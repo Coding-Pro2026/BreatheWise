@@ -570,12 +570,18 @@ export const api = {
     }
   },
 
-  getAirQuality: async (lat: number, lon: number, city: string, country = ''): Promise<{ airQuality: AirQualityData }> => {
+  getAirQuality: async (
+    lat: number,
+    lon: number,
+    city: string,
+    country = '',
+    options: { force?: boolean } = {}
+  ): Promise<{ airQuality: AirQualityData }> => {
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
       throw new ApiError('Valid latitude and longitude are required.', 400);
     }
     try {
-      return { airQuality: await fetchAirQuality(lat, lon, city.slice(0, 80) || 'Your city', country.slice(0, 80)) };
+      return { airQuality: await fetchAirQuality(lat, lon, city.slice(0, 80) || 'Your city', country.slice(0, 80), options) };
     } catch (err) {
       const msg = err instanceof Error && /API key/i.test(err.message) ? err.message : null;
       throw new ApiError(msg || 'Live atmospheric feed temporarily unreachable. Please retry shortly.', 502);

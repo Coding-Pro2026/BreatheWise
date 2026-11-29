@@ -144,13 +144,13 @@ function AppShell() {
     return () => window.removeEventListener('keydown', onKey);
   }, [mobileMenuOpen]);
 
-  const loadAirQuality = useCallback(async (lat: number, lon: number, city: string) => {
+  const loadAirQuality = useCallback(async (lat: number, lon: number, city: string, force = false) => {
     // Ignore responses from superseded requests (e.g. rapid city switching)
     const requestId = ++aqRequestId.current;
     setAqLoading(true);
     setAqError(null);
     try {
-      const { airQuality: data } = await api.getAirQuality(lat, lon, city);
+      const { airQuality: data } = await api.getAirQuality(lat, lon, city, '', { force });
       if (requestId === aqRequestId.current) setAirQuality(data);
     } catch (err) {
       if (requestId === aqRequestId.current) {
@@ -389,7 +389,7 @@ function AppShell() {
                     aqLoading={aqLoading}
                     aqError={aqError}
                     currentRank={currentRank}
-                    onRefreshAq={() => loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city)}
+                    onRefreshAq={() => loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city, true)}
                     onSelectCity={handleSelectCity}
                     onNavigate={(tab) => setActiveTab(tab)}
                   />
@@ -400,7 +400,7 @@ function AppShell() {
                     airQuality={airQuality}
                     aqLoading={aqLoading}
                     aqError={aqError}
-                    onRefreshAq={() => loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city)}
+                    onRefreshAq={() => loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city, true)}
                   />
                 )}
                 {activeTab === 'health' && (

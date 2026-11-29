@@ -209,7 +209,8 @@ export async function fetchAirQuality(
   latitude: number,
   longitude: number,
   city: string,
-  country = ''
+  country = '',
+  options: { force?: boolean } = {}
 ): Promise<AirQualityData> {
   if (!isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
     throw new Error('Invalid coordinates for air quality lookup.');
@@ -223,8 +224,9 @@ export async function fetchAirQuality(
     country: country || data.country,
   });
 
+  // An explicit user refresh (force) bypasses the cache; normal navigation reuses it
   const cached = AQ_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (!options.force && cached && cached.expiresAt > Date.now()) {
     return relabel(cached.data);
   }
 
