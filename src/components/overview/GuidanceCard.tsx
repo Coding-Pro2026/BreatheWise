@@ -1,4 +1,3 @@
-import React from 'react';
 import { AppWindow, ArrowRight, Bike, ShieldCheck } from 'lucide-react';
 import { buildGuidance, type GuidanceTone } from '../../lib/guidance';
 import { cn } from '../../lib/cn';

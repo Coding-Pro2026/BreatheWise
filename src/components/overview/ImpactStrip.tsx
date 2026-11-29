@@ -1,4 +1,3 @@
-import React from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Card } from '../ui/card';

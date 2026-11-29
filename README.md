@@ -163,6 +163,15 @@ All keys are optional and entered by each user in the **API Keys** tab.
 - **CSP** blocks scripts from other origins and limits network access to Open-Meteo and Gemini, which reduces the impact of any injected script on stored keys.
 - **Trade-off:** because there are no shared accounts, the leaderboard ranks you against a built-in reference community rather than other real users.
 
+## Reliability & Accessibility
+
+- **Works in embedded previews:** confirmations use an in-app dialog, never `window.confirm`, which sandboxed iframes block silently.
+- **Errors are always visible:** every screen has loading, empty, error-with-retry and stale-data states. Each screen has its own error boundary, and unexpected async failures surface as a notification instead of failing silently.
+- **Safe storage:** data that can't be read is kept as a recovery copy (included in exports) instead of being overwritten.
+- **Deploy-safe:** after a new Netlify deploy, an open tab that requests an outdated code chunk reloads once to pick up the new version.
+- **Older browsers:** avoids APIs and syntax that break older Safari (`AbortSignal.timeout`, regex lookbehind), and a test guards against regressions.
+- **Accessibility:** keyboard-operable comboboxes, radio groups, switches and dialogs (focus trap and focus return), labelled form fields with inline errors, a skip link, live regions for status updates, and WCAG AA color contrast.
+
 ---
 
 ## License

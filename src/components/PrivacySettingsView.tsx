@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Download, Moon, ShieldCheck, Sun, Trash2, Upload, X } from 'lucide-react';
+import { Check, Download, Loader2, Trash2, Upload } from 'lucide-react';
 import { api } from '../lib/api';
+import { downloadJson } from '../lib/download';
+import { errorMessage } from '../lib/errors';
 import { isStoragePersistent } from '../lib/storage';
+import { cn } from '../lib/cn';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { Dialog, useConfirm } from './ui/dialog';
+import { Field, Input, Switch } from './ui/field';
+import { Alert, PageHeader } from './ui/feedback';
+import { SegmentedControl } from './ui/segmented-control';
+import { useToast } from './ui/toast';
 import type { AccentTheme, PrivacySettings, UserAccount, WorkspacePreferences } from '../types';
 
 interface PrivacySettingsViewProps {
@@ -12,119 +22,88 @@ interface PrivacySettingsViewProps {
 }
 
 const ACCENTS: Array<{ id: AccentTheme; label: string; swatch: string }> = [
-  { id: 'teal', label: 'Glacier Teal', swatch: '#0d9488' },
-  { id: 'nordic', label: 'Nordic Blue', swatch: '#2563eb' },
-  { id: 'pine', label: 'Pine Emerald', swatch: '#15803d' },
-  { id: 'amber', label: 'Winter Amber', swatch: '#b45309' },
+  { id: 'teal', label: 'Teal', swatch: '#0d9488' },
+  { id: 'nordic', label: 'Blue', swatch: '#2563eb' },
+  { id: 'pine', label: 'Green', swatch: '#15803d' },
+  { id: 'amber', label: 'Amber', swatch: '#b45309' },
 ];
 
-export function PrivacySettingsView({
-  user,
-  onUserUpdated,
-  onDataErased,
-  onRestored,
-}: PrivacySettingsViewProps) {
-  const [displayName, setDisplayName] = useState(user.displayName);
-  const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+type Patch = { displayName?: string; preferences?: Partial<WorkspacePreferences>; privacy?: Partial<PrivacySettings> };
+
+export function PrivacySettingsView({ user, onUserUpdated, onDataErased, onRestored }: PrivacySettingsViewProps) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [name, setName] = useState(user.displayName);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [removeKeys, setRemoveKeys] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [alsoRemoveKeys, setAlsoRemoveKeys] = useState(false);
+  const [busy, setBusy] = useState<'export' | 'restore' | 'chat' | null>(null);
   const restoreRef = useRef<HTMLInputElement | null>(null);
+  const accentRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const persistent = isStoragePersistent();
 
+  useEffect(() => setName(user.displayName), [user.displayName]);
   useEffect(() => {
-    setDisplayName(user.displayName);
-  }, [user.displayName]);
-
-  useEffect(() => {
-    if (!savedNotice) return;
-    const t = window.setTimeout(() => setSavedNotice(null), 3000);
+    if (saveState !== 'saved') return;
+    const t = window.setTimeout(() => setSaveState('idle'), 2000);
     return () => window.clearTimeout(t);
-  }, [savedNotice]);
+  }, [saveState]);
 
-  useEffect(() => {
-    if (!confirmDeleteOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deleting) setConfirmDeleteOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [confirmDeleteOpen, deleting]);
-
-  const patchSettings = async (patch: {
-    displayName?: string;
-    preferences?: Partial<WorkspacePreferences>;
-    privacy?: Partial<PrivacySettings>;
-  }) => {
-    setSaving(true);
-    setError(null);
-    setSavedNotice(null);
+  const patch = async (p: Patch): Promise<boolean> => {
+    setSaveState('saving');
     try {
-      const { user: updated } = await api.updateProfile(patch);
+      const { user: updated } = await api.updateProfile(p);
       onUserUpdated(updated);
-      setSavedNotice('Settings saved on this device.');
+      setSaveState('saved');
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save settings.');
+      setSaveState('idle');
+      toast.error(errorMessage(err, 'Could not save this setting.'));
+      return false;
+    }
+  };
+
+  const saveName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (trimmed.length < 2) {
+      setNameError('Use at least 2 characters.');
+      return;
+    }
+    setNameError(null);
+    if (await patch({ displayName: trimmed })) toast.success('Name updated.');
+  };
+
+  const exportData = async () => {
+    setBusy('export');
+    try {
+      downloadJson(await api.exportPrivacyData(), `breathewise-backup-${new Date().toISOString().slice(0, 10)}.json`);
+      toast.success('Backup downloaded. It never includes your API keys.');
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not export your data.'));
     } finally {
-      setSaving(false);
+      setBusy(null);
     }
   };
 
-  const handleExportData = async () => {
-    setError(null);
-    try {
-      const payload = await api.exportPrivacyData();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `breathewise-private-export-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      // Revoking synchronously can cancel the download in some browsers
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setSavedNotice('Downloaded your complete personal data archive (JSON).');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Export failed.');
-    }
-  };
-
-  const handleClearChat = async () => {
-    if (!window.confirm('Permanently clear all of your AI advisor conversations?')) return;
-    setError(null);
-    try {
-      await api.clearChatHistory();
-      setSavedNotice('Cleared all private AI advisor conversations.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not clear conversations.');
-    }
-  };
-
-  const handleDeleteAccount = async () => {
-    setDeleting(true);
-    setError(null);
-    try {
-      await api.deleteAllData({ includeKeys: alsoRemoveKeys });
-      onDataErased(alsoRemoveKeys);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete data.');
-      setDeleting(false);
-    }
-  };
-
-  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const restore = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setError(null);
     if (file.size > 5 * 1024 * 1024) {
-      setError('Backup file must be smaller than 5 MB.');
+      toast.error('Backup files must be smaller than 5 MB.');
       return;
     }
-    if (!window.confirm('Restoring replaces all BreatheWise data in this browser with the backup. Continue?')) return;
+    const ok = await confirm({
+      title: 'Restore this backup?',
+      description: 'All BreatheWise data in this browser will be replaced with the backup. Export a backup first if you want to keep the current data.',
+      confirmLabel: 'Restore backup',
+      destructive: true,
+    });
+    if (!ok) return;
+    setBusy('restore');
     try {
       let parsed: unknown;
       try {
@@ -133,450 +112,295 @@ export function PrivacySettingsView({
         throw new Error('This file is not valid JSON.');
       }
       const { user: restored } = await api.importPrivacyData(parsed);
+      toast.success('Backup restored.');
       onRestored(restored);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not restore this backup.');
+      toast.error(errorMessage(err, 'Could not restore this backup.'));
+    } finally {
+      setBusy(null);
     }
+  };
+
+  const clearChat = async () => {
+    const ok = await confirm({
+      title: 'Clear all conversations?',
+      description: 'Your advisor chat history on this device will be permanently deleted. Remembered health details are kept.',
+      confirmLabel: 'Clear conversations',
+      destructive: true,
+    });
+    if (!ok) return;
+    setBusy('chat');
+    try {
+      await api.clearChatHistory();
+      toast.success('Conversations cleared.');
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not clear conversations.'));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteAll = async () => {
+    setDeleting(true);
+    try {
+      await api.deleteAllData({ includeKeys: removeKeys });
+      setDeleteOpen(false);
+      onDataErased(removeKeys);
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not delete your data.'));
+      setDeleting(false);
+    }
+  };
+
+  const prefs = user.preferences;
+  const accentIndex = Math.max(0, ACCENTS.findIndex((a) => a.id === prefs.accent));
+  const onAccentKey = (e: React.KeyboardEvent, i: number) => {
+    const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (!delta) return;
+    e.preventDefault();
+    const next = (i + delta + ACCENTS.length) % ACCENTS.length;
+    accentRefs.current[next]?.focus();
+    patch({ preferences: { accent: ACCENTS[next].id } });
   };
 
   return (
     <div className="space-y-6">
-      {savedNotice && (
-        <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
-          <Check className="w-4 h-4 shrink-0" />
-          <span>{savedNotice}</span>
-        </div>
+      <PageHeader
+        eyebrow="Settings"
+        title="Privacy & display"
+        description="Everything here is stored only in this browser."
+        actions={
+          <span className="inline-flex h-8 items-center gap-1.5 text-[13px] text-slate-500 dark:text-slate-400" aria-live="polite">
+            {saveState === 'saving' && (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                Saving…
+              </>
+            )}
+            {saveState === 'saved' && (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                Saved
+              </>
+            )}
+          </span>
+        }
+      />
+
+      {!persistent && (
+        <Alert tone="warning" title="Storage is blocked">
+          This browser isn’t allowing site storage (for example private browsing), so changes will be lost when you close the tab. Export a backup to keep them.
+        </Alert>
       )}
 
-      {error && (
-        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-          {error}
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Workspace Customization Panel */}
-        <div className="xl:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6">
-          <div>
-            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              Workspace Customization
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Personalize theme, accent palette, layout density, motion, and measurement scales.
-            </p>
-          </div>
-
-          {/* Theme Mode */}
-          <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
-            <div>
-              <p className="text-sm font-medium text-slate-900 dark:text-white">Appearance</p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Switch between crisp daylight and low-glare dark mode.
-              </p>
-            </div>
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg shrink-0">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => patchSettings({ preferences: { theme: 'light' } })}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  user.preferences.theme === 'light'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <Sun className="w-3.5 h-3.5" />
-                <span>Light</span>
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => patchSettings({ preferences: { theme: 'dark' } })}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  user.preferences.theme === 'dark'
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                <Moon className="w-3.5 h-3.5" />
-                <span>Dark</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Accent Color */}
-          <div className="pb-5 border-b border-slate-200 dark:border-slate-800">
-            <p className="text-sm font-medium text-slate-900 dark:text-white mb-2.5">
-              Accent Palette
-            </p>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              {ACCENTS.map((item) => {
-                const selected = user.preferences.accent === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={saving}
-                    onClick={() => patchSettings({ preferences: { accent: item.id } })}
-                    className={`flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border transition-colors ${
-                      selected
-                        ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-strong)]'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span
-                      className="w-3 h-3 rounded-sm shrink-0"
-                      style={{ backgroundColor: item.swatch }}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <div className="space-y-6">
+          <Card aria-labelledby="profile-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="profile-title">Profile</CardTitle>
+                <CardDescription>
+                  Your anonymous handle is <span className="font-mono text-slate-700 dark:text-slate-300">{user.anonymousHandle}</span>.
+                </CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={saveName} noValidate className="flex items-start gap-2">
+                <Field label="Display name" error={nameError} className="flex-1">
+                  {(p) => (
+                    <Input
+                      {...p}
+                      maxLength={60}
+                      value={name}
+                      onChange={(e) => {
+                        setName(e.target.value);
+                        setNameError(null);
+                      }}
                     />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+                  )}
+                </Field>
+                <Button type="submit" className="mt-[26px]" disabled={name.trim() === user.displayName || saveState === 'saving'}>
+                  Save
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
 
-          {/* Units & Density */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Air Quality Scale
-              </p>
-              <div className="grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-                {(['us', 'eu'] as const).map((scale) => (
-                  <button
-                    key={scale}
-                    type="button"
-                    disabled={saving}
-                    onClick={() => patchSettings({ preferences: { aqiScale: scale } })}
-                    className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      user.preferences.aqiScale === scale
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {scale === 'us' ? 'US AQI' : 'European EAQI'}
-                  </button>
+          <Card aria-labelledby="display-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="display-title">Display</CardTitle>
+                <CardDescription>Theme, color and units.</CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div className="grid gap-5 sm:grid-cols-2">
+                {(
+                  [
+                    { label: 'Theme', key: 'theme', options: [{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }] },
+                    { label: 'Layout', key: 'density', options: [{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }] },
+                    { label: 'Air quality scale', key: 'aqiScale', options: [{ value: 'us', label: 'US AQI' }, { value: 'eu', label: 'EU AQI' }] },
+                    { label: 'Temperature', key: 'tempUnit', options: [{ value: 'c', label: '°C' }, { value: 'f', label: '°F' }] },
+                    { label: 'Distance', key: 'distanceUnit', options: [{ value: 'km', label: 'km' }, { value: 'mi', label: 'miles' }] },
+                  ] as const
+                ).map((row) => (
+                  <div key={row.key}>
+                    <p className="mb-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300">{row.label}</p>
+                    <SegmentedControl
+                      label={row.label}
+                      value={prefs[row.key] as string}
+                      onChange={(v) => patch({ preferences: { [row.key]: v } as Partial<WorkspacePreferences> })}
+                      options={row.options.map((o) => ({ value: o.value as string, label: o.label }))}
+                    />
+                  </div>
                 ))}
               </div>
-            </div>
 
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Layout Density
-              </p>
-              <div className="grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-                {(['comfortable', 'compact'] as const).map((density) => (
-                  <button
-                    key={density}
-                    type="button"
-                    disabled={saving}
-                    onClick={() => patchSettings({ preferences: { density } })}
-                    className={`py-1.5 text-xs font-medium rounded-md capitalize transition-colors ${
-                      user.preferences.density === density
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {density}
-                  </button>
-                ))}
+              <div>
+                <p className="mb-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300" id="accent-label">
+                  Accent color
+                </p>
+                <div role="radiogroup" aria-labelledby="accent-label" className="flex flex-wrap gap-2">
+                  {ACCENTS.map((a, i) => {
+                    const selected = a.id === prefs.accent;
+                    return (
+                      <button
+                        key={a.id}
+                        ref={(el) => {
+                          accentRefs.current[i] = el;
+                        }}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={i === accentIndex ? 0 : -1}
+                        onClick={() => patch({ preferences: { accent: a.id } })}
+                        onKeyDown={(e) => onAccentKey(e, i)}
+                        className={cn(
+                          'inline-flex h-9 items-center gap-2 rounded-xl border px-3 text-[13px] font-medium transition-[border-color,background-color] duration-150',
+                          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]',
+                          selected
+                            ? 'border-slate-900 bg-slate-50 text-slate-900 dark:border-white dark:bg-slate-800 dark:text-white'
+                            : 'border-slate-200 text-slate-600 hover:border-slate-300 dark:border-slate-700 dark:text-slate-300'
+                        )}
+                      >
+                        <span className="h-3.5 w-3.5 rounded-full" style={{ backgroundColor: a.swatch }} aria-hidden="true" />
+                        {a.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
 
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Temperature
-              </p>
-              <div className="grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-                {(['c', 'f'] as const).map((unit) => (
-                  <button
-                    key={unit}
-                    type="button"
-                    onClick={() => patchSettings({ preferences: { tempUnit: unit } })}
-                    className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      user.preferences.tempUnit === unit
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {unit === 'c' ? 'Celsius (°C)' : 'Fahrenheit (°F)'}
-                  </button>
-                ))}
+              <div className="border-t border-slate-100 dark:border-slate-800">
+                <Switch
+                  label="Reduce motion"
+                  description="Turn off animations and transitions."
+                  checked={prefs.reducedMotion}
+                  onChange={(v) => patch({ preferences: { reducedMotion: v } })}
+                />
               </div>
-            </div>
-
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Distance Units
-              </p>
-              <div className="grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-                {(['km', 'mi'] as const).map((unit) => (
-                  <button
-                    key={unit}
-                    type="button"
-                    onClick={() => patchSettings({ preferences: { distanceUnit: unit } })}
-                    className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      user.preferences.distanceUnit === unit
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {unit === 'km' ? 'Kilometers' : 'Miles'}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Reduced Motion */}
-          <label className="flex items-center justify-between gap-4 cursor-pointer">
-            <div>
-              <p className="text-sm font-medium text-slate-900 dark:text-white">Reduced Motion</p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Disable interface transitions and micro-animations.
-              </p>
-            </div>
-            <input
-              type="checkbox"
-              checked={user.preferences.reducedMotion}
-              onChange={(e) => patchSettings({ preferences: { reducedMotion: e.target.checked } })}
-              className="h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
-            />
-          </label>
+            </CardContent>
+          </Card>
         </div>
 
-        {/* Data Privacy & Access Isolation Center */}
-        <div className="xl:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6">
-          <div className="flex items-start gap-3">
-            <ShieldCheck className="w-5 h-5 text-[var(--accent-primary)] shrink-0 mt-0.5" />
-            <div>
-              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                Data Privacy &amp; Local Storage
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                {user.isDemo ? 'Sample profile. ' : ''}Your profile, health notes, advisor chats and workouts are stored
-                only in this browser. Nothing is uploaded to a BreatheWise server. Export a backup to move your data to
-                another device.
-                {!persistent && ' Warning: this browser is blocking storage, so data will be lost when the tab closes.'}
-              </p>
-            </div>
-          </div>
-
-          {/* Display Name Update */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (displayName.trim().length >= 2) {
-                patchSettings({ displayName: displayName.trim() });
-              }
-            }}
-            className="flex items-end gap-2.5 pb-5 border-b border-slate-200 dark:border-slate-800"
-          >
-            <div className="flex-1">
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Display Name (Anonymous handle: <span className="font-mono">{user.anonymousHandle}</span>)
-              </label>
-              <input
-                type="text"
-                minLength={2}
-                maxLength={60}
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={saving}
-              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-950 rounded-lg hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap"
-            >
-              Update Name
-            </button>
-          </form>
-
-          {/* Privacy Toggles */}
-          <div className="space-y-4 pb-5 border-b border-slate-200 dark:border-slate-800">
-            <label className="flex items-start justify-between gap-4 cursor-pointer">
+        <div className="space-y-6">
+          <Card aria-labelledby="privacy-title">
+            <CardHeader>
               <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-white">
-                  Appear on Community Leaderboard
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Turn off to keep your points and rank completely private while still logging actions.
-                </p>
+                <CardTitle id="privacy-title">Privacy</CardTitle>
+                <CardDescription>Control what appears on the leaderboard and share cards.</CardDescription>
               </div>
-              <input
-                type="checkbox"
+            </CardHeader>
+            <CardContent className="divide-y divide-slate-100 py-0 sm:py-0 dark:divide-slate-800">
+              <Switch
+                label="Show me on the leaderboard"
+                description="Turn off to keep your points and rank private."
                 checked={user.privacy.leaderboardOptIn}
-                onChange={(e) => patchSettings({ privacy: { leaderboardOptIn: e.target.checked } })}
-                className="mt-1 h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
+                onChange={(v) => patch({ privacy: { leaderboardOptIn: v } })}
               />
-            </label>
-
-            <label className="flex items-start justify-between gap-4 cursor-pointer">
-              <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-white">
-                  Anonymous Handle Mode
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Display <span className="font-mono">{user.anonymousHandle}</span> and hide your
-                  district name on public leaderboards and share cards.
-                </p>
-              </div>
-              <input
-                type="checkbox"
+              <Switch
+                label="Anonymous mode"
+                description={`Show ${user.anonymousHandle} instead of your name and hide your neighborhood.`}
                 checked={user.privacy.anonymousMode}
-                onChange={(e) => patchSettings({ privacy: { anonymousMode: e.target.checked } })}
-                className="mt-1 h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
+                onChange={(v) => patch({ privacy: { anonymousMode: v } })}
               />
-            </label>
-
-            <label className="flex items-start justify-between gap-4 cursor-pointer">
-              <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-white">
-                  Show Neighborhood on Social Progress Cards
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Disable to show only your city name when exporting shareable PNG cards.
-                </p>
-              </div>
-              <input
-                type="checkbox"
+              <Switch
+                label="Neighborhood on share cards"
+                description="Turn off to show only your city."
                 checked={user.privacy.shareNeighborhoodOnCard}
-                onChange={(e) =>
-                  patchSettings({ privacy: { shareNeighborhoodOnCard: e.target.checked } })
-                }
-                className="mt-1 h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
+                onChange={(v) => patch({ privacy: { shareNeighborhoodOnCard: v } })}
               />
-            </label>
-
-            <label className="flex items-start justify-between gap-4 cursor-pointer">
-              <div>
-                <p className="text-sm font-medium text-slate-900 dark:text-white">
-                  Include Synced Workouts in AI Advice
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Allows the GenAI assistant to consider your recent workout load when recommending daily plans.
-                </p>
-              </div>
-              <input
-                type="checkbox"
+              <Switch
+                label="Use workouts in AI advice"
+                description="Lets the planner consider your recent workout load."
                 checked={user.privacy.fitnessDataOptIn}
-                onChange={(e) => patchSettings({ privacy: { fitnessDataOptIn: e.target.checked } })}
-                className="mt-1 h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
+                onChange={(v) => patch({ privacy: { fitnessDataOptIn: v } })}
               />
-            </label>
-          </div>
+            </CardContent>
+          </Card>
 
-          {/* Data Sovereignty Actions */}
-          <div className="space-y-3">
-            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Your Data Rights
-            </p>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={handleExportData}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Export Backup (JSON)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => restoreRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Restore Backup</span>
-              </button>
-              <input
-                ref={restoreRef}
-                type="file"
-                accept="application/json,.json"
-                className="hidden"
-                onChange={handleRestore}
-                aria-label="Restore a BreatheWise backup file"
-              />
-
-              <button
-                type="button"
-                onClick={handleClearChat}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Clear AI Chat History</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{user.isDemo ? 'Start My Own Profile' : 'Delete Profile & All Data'}</span>
-              </button>
-            </div>
-          </div>
+          <Card aria-labelledby="data-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="data-title">Your data</CardTitle>
+                <CardDescription>Back up, move to another device, or erase everything.</CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <input ref={restoreRef} type="file" accept="application/json,.json" className="hidden" onChange={restore} aria-label="Choose a backup file to restore" />
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={exportData} disabled={busy !== null}>
+                  {busy === 'export' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Download className="h-4 w-4" aria-hidden="true" />}
+                  Export backup
+                </Button>
+                <Button onClick={() => restoreRef.current?.click()} disabled={busy !== null}>
+                  {busy === 'restore' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Upload className="h-4 w-4" aria-hidden="true" />}
+                  Restore backup
+                </Button>
+                <Button variant="ghost" onClick={clearChat} disabled={busy !== null}>
+                  Clear conversations
+                </Button>
+              </div>
+              <div className="rounded-xl border border-red-200 p-4 dark:border-red-900/60">
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">{user.isDemo ? 'Clear sample data' : 'Delete everything'}</p>
+                <p className="mt-0.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400">
+                  Erases your profile, health notes, plans, chats, workouts and challenge history from this browser.
+                </p>
+                <Button variant="danger" size="sm" className="mt-3" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {user.isDemo ? 'Clear sample data' : 'Delete all data'}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
         </div>
       </div>
 
-      {/* Permanent data deletion modal */}
-      {confirmDeleteOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirm deleting all data"
-        >
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-md w-full p-6 shadow-xl">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                {user.isDemo ? 'Clear the sample data?' : 'Permanently delete your data?'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                aria-label="Cancel deletion"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-4">
-              This erases your profile, health notes, AI plans, advisor chats, workouts and challenge history from
-              this browser. {user.isDemo ? 'You can then create your own profile.' : 'Export a backup first if you want to keep a copy. This cannot be undone.'}
-            </p>
-            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 mb-6 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={alsoRemoveKeys}
-                onChange={(e) => setAlsoRemoveKeys(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300"
-              />
-              <span>Also remove my saved API keys</span>
-            </label>
-            <div className="flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={handleDeleteAccount}
-                className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-60"
-              >
-                {deleting ? 'Erasing...' : user.isDemo ? 'Clear Sample Data' : 'Delete Permanently'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Dialog
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        busy={deleting}
+        size="sm"
+        role="alertdialog"
+        title={user.isDemo ? 'Clear the sample data?' : 'Delete all your data?'}
+        description={user.isDemo ? 'You can then create your own profile.' : 'This cannot be undone. Export a backup first if you want a copy.'}
+        footer={
+          <>
+            <Button onClick={() => setDeleteOpen(false)} disabled={deleting}>
+              Cancel
+            </Button>
+            <Button variant="danger" onClick={deleteAll} disabled={deleting}>
+              {deleting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              {user.isDemo ? 'Clear sample data' : 'Delete permanently'}
+            </Button>
+          </>
+        }
+      >
+        <label className="flex cursor-pointer items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
+          <input type="checkbox" checked={removeKeys} onChange={(e) => setRemoveKeys(e.target.checked)} className="h-4 w-4 rounded border-slate-300 accent-[var(--accent-primary)]" />
+          Also remove my saved API keys
+        </label>
+      </Dialog>
     </div>
   );
 }

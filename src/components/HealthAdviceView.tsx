@@ -1,28 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  Brain,
-  Check,
-  CheckCircle2,
-  HeartPulse,
-  Plus,
-  RefreshCw,
-  Send,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Brain, Check, CheckCircle2, HeartPulse, Loader2, Plus, RotateCcw, ShieldAlert, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
-import type {
-  AirQualityData,
-  ChatMessage,
-  HealthConditionProfile,
-  HealthDayAdvisory,
-  HealthMemoryFact,
-  PersonalizedHealthAdvice,
-  UserAccount,
-} from '../types';
+import { errorMessage } from '../lib/errors';
+import { cn } from '../lib/cn';
+import { ChatPanel } from './common/ChatPanel';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { Field, Input, Select, Textarea } from './ui/field';
+import { Alert, Badge, EmptyState, PageHeader, ToggleChip, type Tone } from './ui/feedback';
+import { Skeleton } from './ui/skeleton';
+import { useToast } from './ui/toast';
+import type { AirQualityData, HealthConditionProfile, HealthDayAdvisory, HealthMemoryFact, PersonalizedHealthAdvice, UserAccount } from '../types';
 
 interface HealthAdviceViewProps {
   user: UserAccount;
@@ -30,877 +18,518 @@ interface HealthAdviceViewProps {
   onOpenKeys: () => void;
 }
 
-const CONDITION_PRESETS = [
-  'Asthma',
-  'Allergic Rhinitis',
-  'Dust / Smog Sensitivity',
-  'COPD / Chronic Bronchitis',
-  'Sinus / Airway Migraines',
-  'Exercise-Induced Bronchospasm',
+type ListField = 'conditions' | 'pollutantTriggers' | 'medications';
+
+const PRESETS: Record<ListField, { label: string; items: string[]; max: number; placeholder: string }> = {
+  conditions: {
+    label: 'Health conditions',
+    items: ['Asthma', 'Allergic Rhinitis', 'Dust / Smog Sensitivity', 'COPD / Chronic Bronchitis', 'Sinus / Airway Migraines', 'Exercise-Induced Bronchospasm'],
+    max: 60,
+    placeholder: 'Add a condition',
+  },
+  pollutantTriggers: {
+    label: 'Triggers and allergies',
+    items: ['PM2.5 Fine Smoke', 'PM10 Dust & Road Grit', 'NO₂ Traffic Exhaust', 'Ground-Level Ozone', 'Cold Dry Winter Air', 'Wood Smoke / Biomass'],
+    max: 60,
+    placeholder: 'Add a trigger (e.g. pollen)',
+  },
+  medications: {
+    label: 'Inhalers, medication and gear',
+    items: ['Rescue Inhaler (Albuterol / Salbutamol)', 'Daily Controller Inhaler', 'Non-Drowsy Antihistamine', 'Saline Nasal Rinse / Spray', 'Sealed N95 / FFP2 Mask', 'Lubricating Eye Drops'],
+    max: 80,
+    placeholder: 'Add an inhaler or medication',
+  },
+};
+
+const CHAT_PROMPTS = [
+  'I have asthma triggered by PM2.5 and cold air, and I carry an albuterol inhaler. Which days should I avoid going outside?',
+  'I’m allergic to traffic exhaust and dust. Do I need my antihistamine and mask for tomorrow’s commute?',
+  'My child gets a winter cough when AQI goes above 120. When is it safe to play outside?',
 ];
 
-const TRIGGER_PRESETS = [
-  'PM2.5 Fine Smoke',
-  'PM10 Dust & Road Grit',
-  'NO₂ Traffic Exhaust',
-  'Ground-Level Ozone',
-  'Cold Dry Winter Air',
-  'Wood Smoke / Biomass',
-];
+const CATEGORY_LABEL: Record<HealthMemoryFact['category'], string> = {
+  condition: 'Condition',
+  allergy_trigger: 'Allergy / trigger',
+  medication: 'Medication / gear',
+  lifestyle_constraint: 'Routine',
+};
 
-const MEDICATION_PRESETS = [
-  'Rescue Inhaler (Albuterol / Salbutamol)',
-  'Daily Controller Inhaler',
-  'Non-Drowsy Antihistamine',
-  'Saline Nasal Rinse / Spray',
-  'Sealed N95 / FFP2 Mask',
-  'Lubricating Eye Drops',
-];
+const VERDICT: Record<HealthDayAdvisory['verdict'], { tone: Tone; icon: React.ComponentType<{ className?: string }> }> = {
+  Safe: { tone: 'success', icon: CheckCircle2 },
+  Caution: { tone: 'warning', icon: AlertTriangle },
+  'Avoid Outdoors': { tone: 'danger', icon: ShieldAlert },
+};
 
-const HEALTH_CHAT_PROMPTS = [
-  'I have asthma triggered by PM2.5 and cold air, and I carry an albuterol rescue inhaler. Which days should I avoid going outside?',
-  'I am allergic to traffic exhaust (NO2) and dust. Do I need my antihistamine and mask for tomorrow’s commute?',
-  'Remember that my child gets a winter cough when AQI goes above 120. Plan safe outdoor timing for us.',
-];
+const EMPTY_PROFILE: HealthConditionProfile = { conditions: [], pollutantTriggers: [], medications: [], additionalNotes: '' };
 
-function getVerdictStyle(verdict: HealthDayAdvisory['verdict']): {
-  text: string;
-  surface: string;
-  icon: React.ComponentType<{ className?: string }>;
-} {
-  if (verdict === 'Safe') {
-    return {
-      text: 'text-emerald-700 dark:text-emerald-400',
-      surface: 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900',
-      icon: CheckCircle2,
-    };
-  }
-  if (verdict === 'Caution') {
-    return {
-      text: 'text-amber-700 dark:text-amber-400',
-      surface: 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900',
-      icon: AlertTriangle,
-    };
-  }
-  return {
-    text: 'text-rose-700 dark:text-rose-400',
-    surface: 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-900',
-    icon: ShieldAlert,
-  };
+function sameProfile(a: HealthConditionProfile, b: HealthConditionProfile): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function getTriggerStatusColor(status: 'Low' | 'Elevated' | 'High'): string {
-  if (status === 'Low') return 'text-emerald-700 dark:text-emerald-400';
-  if (status === 'Elevated') return 'text-amber-700 dark:text-amber-400';
-  return 'text-rose-700 dark:text-rose-400';
-}
-
-function categoryLabel(cat: HealthMemoryFact['category']): string {
-  switch (cat) {
-    case 'condition':
-      return 'Condition';
-    case 'allergy_trigger':
-      return 'Allergy / Trigger';
-    case 'medication':
-      return 'Medication / Gear';
-    case 'lifestyle_constraint':
-      return 'Routine Constraint';
-  }
-}
-
-export function HealthAdviceView({ user, airQuality, onOpenKeys }: HealthAdviceViewProps) {
-  const [healthProfile, setHealthProfile] = useState<HealthConditionProfile>({
-    conditions: [],
-    pollutantTriggers: [],
-    medications: [],
-    additionalNotes: '',
-  });
+export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
+  const toast = useToast();
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<HealthConditionProfile>(EMPTY_PROFILE);
+  const [draft, setDraft] = useState<HealthConditionProfile>(EMPTY_PROFILE);
   const [memories, setMemories] = useState<HealthMemoryFact[]>([]);
   const [advice, setAdvice] = useState<PersonalizedHealthAdvice | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [profileSaved, setProfileSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Manual memory quick add
-  const [newMemCategory, setNewMemCategory] = useState<HealthMemoryFact['category']>('allergy_trigger');
-  const [newMemFact, setNewMemFact] = useState('');
+  const [adviceError, setAdviceError] = useState<string | null>(null);
+  const [customInputs, setCustomInputs] = useState<Record<ListField, string>>({ conditions: '', pollutantTriggers: '', medications: '' });
+  const [memCategory, setMemCategory] = useState<HealthMemoryFact['category']>('allergy_trigger');
+  const [memFact, setMemFact] = useState('');
+  const [memError, setMemError] = useState<string | null>(null);
   const [addingMem, setAddingMem] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Custom item inputs
-  const [customTrigger, setCustomTrigger] = useState('');
-  const [customMed, setCustomMed] = useState('');
+  const dirty = !sameProfile(draft, saved);
 
-  // Shared GenAI Health Memory Chat
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [chatInput, setChatInput] = useState('');
-  const [chatLoading, setChatLoading] = useState(false);
-  const [rememberedToast, setRememberedToast] = useState<string | null>(null);
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    Promise.all([api.getHealthAdvisor(), api.getChatHistory()])
-      .then(([hRes, cRes]) => {
-        if (!active) return;
-        setHealthProfile(hRes.healthProfile);
-        setMemories(hRes.memories);
-        setAdvice(hRes.advice);
-        setMessages(cRes.messages);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load health advisor.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+  const load = useCallback(async () => {
+    setStatus('loading');
+    setLoadError(null);
+    try {
+      const res = await api.getHealthAdvisor();
+      setSaved(res.healthProfile);
+      setDraft(res.healthProfile);
+      setMemories(res.memories);
+      setAdvice(res.advice);
+      setStatus('ready');
+    } catch (err) {
+      setLoadError(errorMessage(err, 'Could not load your health profile.'));
+      setStatus('error');
+    }
   }, []);
 
-  // Scroll only the chat panel (not the whole page) to the newest message
   useEffect(() => {
-    const el = chatScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, chatLoading]);
+    load();
+  }, [load]);
 
-  useEffect(() => {
-    if (!rememberedToast) return;
-    const t = window.setTimeout(() => setRememberedToast(null), 6500);
-    return () => window.clearTimeout(t);
-  }, [rememberedToast]);
-
-  useEffect(() => {
-    if (!profileSaved) return;
-    const t = window.setTimeout(() => setProfileSaved(false), 2400);
-    return () => window.clearTimeout(t);
-  }, [profileSaved]);
-
-  const toggleSelection = (
-    field: 'conditions' | 'pollutantTriggers' | 'medications',
-    item: string
-  ) => {
-    setHealthProfile((prev) => {
-      const exists = prev[field].includes(item);
-      return {
-        ...prev,
-        [field]: exists ? prev[field].filter((x) => x !== item) : [...prev[field], item],
-      };
-    });
-  };
-
-  const addCustomItem = (
-    field: 'pollutantTriggers' | 'medications',
-    value: string,
-    clearFn: () => void
-  ) => {
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    setHealthProfile((prev) => ({
+  const toggleItem = (field: ListField, item: string) =>
+    setDraft((prev) => ({
       ...prev,
-      [field]: prev[field].includes(trimmed) ? prev[field] : [...prev[field], trimmed],
+      [field]: prev[field].includes(item) ? prev[field].filter((x) => x !== item) : [...prev[field], item],
     }));
-    clearFn();
+
+  const addCustom = (field: ListField) => {
+    const value = customInputs[field].trim().replace(/\s+/g, ' ');
+    if (!value) return;
+    if (draft[field].length >= 20) {
+      toast.warning('You can list up to 20 items in each section.');
+      return;
+    }
+    if (!draft[field].some((x) => x.toLowerCase() === value.toLowerCase())) {
+      setDraft((prev) => ({ ...prev, [field]: [...prev[field], value] }));
+    }
+    setCustomInputs((prev) => ({ ...prev, [field]: '' }));
   };
 
-  const handleSaveProfile = async (alsoGenerate = false) => {
-    setSavingProfile(true);
-    setError(null);
+  const saveProfile = async (): Promise<boolean> => {
+    setSaving(true);
     try {
-      const { healthProfile: updated } = await api.updateHealthProfile(healthProfile);
-      setHealthProfile(updated);
-      setProfileSaved(true);
-      if (alsoGenerate) {
-        await handleGenerateAdvice();
-      }
+      const { healthProfile } = await api.updateHealthProfile(draft);
+      setSaved(healthProfile);
+      setDraft(healthProfile);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save health profile.');
+      toast.error(errorMessage(err, 'Could not save your health profile.'));
+      return false;
     } finally {
-      setSavingProfile(false);
+      setSaving(false);
     }
   };
 
-  const handleGenerateAdvice = async () => {
+  const handleSave = async () => {
+    if (await saveProfile()) toast.success('Health profile saved.');
+  };
+
+  const handleGenerate = async () => {
+    if (dirty && !(await saveProfile())) return;
     setGenerating(true);
-    setError(null);
+    setAdviceError(null);
     try {
       const { advice: fresh } = await api.generateHealthRecommendations();
       setAdvice(fresh);
+      toast.success('Forecast advice updated.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate health recommendations.');
+      setAdviceError(errorMessage(err, 'Could not generate forecast advice.'));
     } finally {
       setGenerating(false);
     }
   };
 
-  const handleAddManualMemory = async (e: React.FormEvent) => {
+  const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newMemFact.trim().length < 4) return;
+    const fact = memFact.trim();
+    if (fact.length < 4) {
+      setMemError('Please enter at least 4 characters.');
+      return;
+    }
     setAddingMem(true);
-    setError(null);
+    setMemError(null);
     try {
-      const res = await api.addHealthMemory({
-        category: newMemCategory,
-        fact: newMemFact.trim(),
-      });
+      const res = await api.addHealthMemory({ category: memCategory, fact });
       setMemories(res.memories);
-      setNewMemFact('');
+      setMemFact('');
+      toast.success('Saved to memory.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save health note.');
+      setMemError(errorMessage(err, 'Could not save this detail.'));
     } finally {
       setAddingMem(false);
     }
   };
 
-  const handleDeleteMemory = async (id: string) => {
+  const handleDeleteMemory = async (mem: HealthMemoryFact) => {
+    setDeletingId(mem.id);
     try {
-      await api.deleteHealthMemory(id);
-      setMemories((prev) => prev.filter((m) => m.id !== id));
+      await api.deleteHealthMemory(mem.id);
+      setMemories((prev) => prev.filter((m) => m.id !== mem.id));
+      toast.success('Forgotten.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete health memory.');
-    }
-  };
-
-  const handleSendHealthChat = async (promptOverride?: string) => {
-    const content = (promptOverride ?? chatInput).trim();
-    if (!content || chatLoading) return;
-    setChatLoading(true);
-    setError(null);
-    if (!promptOverride) setChatInput('');
-
-    try {
-      const res = await api.sendChatMessage(content);
-      setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
-      setOfflineChatNotice(res.engine === 'offline' ? res.fallbackReason || 'Built-in guidance was used.' : null);
-      if (res.newlyRemembered && res.newlyRemembered.length > 0) {
-        setMemories((prev) => [...res.newlyRemembered, ...prev]);
-        setRememberedToast(
-          `Remembered ${res.newlyRemembered.length} new health detail(s): ${res.newlyRemembered
-            .map((m) => m.fact)
-            .join('; ')}`
-        );
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach AI advisor.');
-      if (!promptOverride) setChatInput(content);
+      toast.error(errorMessage(err, 'Could not delete this detail.'));
     } finally {
-      setChatLoading(false);
+      setDeletingId(null);
     }
   };
+
+  const allItems = useMemo(
+    () =>
+      (Object.keys(PRESETS) as ListField[]).reduce(
+        (acc, f) => ({ ...acc, [f]: Array.from(new Set([...PRESETS[f].items, ...draft[f]])) }),
+        {} as Record<ListField, string[]>
+      ),
+    [draft]
+  );
+
+  const busy = saving || generating;
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-medium text-[var(--accent-primary)] mb-1">
-            <HeartPulse className="w-4 h-4 shrink-0" />
-            <span>Private Health Profile · Persistent AI Chat Memory · Forecast Preparedness</span>
-          </div>
-          <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-            Personalized Health &amp; Forecast Recommendations
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl leading-relaxed">
-            Tell BreatheWise about your allergies, asthma, or medications—either below or directly
-            in chat. The AI remembers your health needs and maps {user.profile.city}’s weather and
-            smog forecast into clear go/stay-indoors and inhaler/gear reminders.
-          </p>
-        </div>
+      <PageHeader
+        eyebrow="Health & AI"
+        title="Health advisor"
+        description={`Your conditions, triggers and medication, mapped onto ${user.profile.city}’s forecast as clear go / stay-indoors advice.`}
+        actions={
+          <Button variant="primary" onClick={handleGenerate} disabled={busy || status !== 'ready'}>
+            {generating ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Sparkles className="h-4 w-4" aria-hidden="true" />}
+            {generating ? 'Generating…' : advice ? 'Update forecast' : 'Generate forecast'}
+          </Button>
+        }
+      />
 
-        <button
-          type="button"
-          onClick={() => handleSaveProfile(true)}
-          disabled={generating || savingProfile}
-          className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 self-start lg:self-auto"
+      {status === 'error' && (
+        <Alert
+          tone="danger"
+          title="Couldn’t load your health data"
+          action={
+            <Button size="sm" onClick={load}>
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry
+            </Button>
+          }
         >
-          {generating ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="w-3.5 h-3.5" />
-          )}
-          <span>
-            {generating
-              ? 'Generating Health Forecast...'
-              : advice
-              ? 'Refresh Forecast Advice'
-              : 'Generate Personalized Advice'}
-          </span>
-        </button>
-      </div>
-
-      {error && (
-        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-          {error}
-        </div>
+          {loadError}
+        </Alert>
       )}
 
-      {rememberedToast && (
-        <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
-          <Brain className="w-4 h-4 shrink-0" />
-          <span>{rememberedToast}</span>
-        </div>
-      )}
-
-      {/* Main Split: Recommendations + Health Profile (7 cols) | AI Health Memory & Chat (5 cols) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 space-y-6">
-          {/* Personalized Day-by-Day Forecast Advice */}
-          {loading ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-              <div className="h-5 w-1/2 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
-              <div className="h-24 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
-            </div>
-          ) : !advice ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center">
-              <HeartPulse className="w-8 h-8 text-[var(--accent-primary)] mx-auto mb-3" />
-              <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                Get daily go/stay-indoors &amp; inhaler preparedness guidance
-              </h3>
-              <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto mt-2 mb-6 leading-relaxed">
-                Select your conditions, pollutant triggers, or medications below—or share them in
-                the health chat—then generate your multi-day {user.profile.city} forecast advisory.
-              </p>
-              <button
-                type="button"
-                onClick={() => handleSaveProfile(true)}
-                disabled={generating}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>{generating ? 'Analyzing forecast...' : 'Generate My Health Advisory'}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              {/* Executive Health Outlook & Medication / Gear Checklist */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-2">
-                    <span>
-                      {advice.city}
-                      {airQuality ? ` · Live AQI ${airQuality.current.usAqi} (${airQuality.riskLevel})` : ''}
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      Updated {new Date(advice.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  </div>
-                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                    {advice.headline}
-                  </h3>
-                  {advice.engine === 'offline' && (
-                    <p className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
-                      <span>Built-in guidance from live air data. {advice.fallbackReason || ''}</span>
-                      <button type="button" onClick={onOpenKeys} className="underline font-semibold">
-                        Open API Keys
-                      </button>
-                    </p>
-                  )}
-                  <p className="text-sm text-slate-700 dark:text-slate-300 mt-2 leading-relaxed">
-                    {advice.overallRiskNote}
-                  </p>
-                </div>
-
-                <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-white mb-2.5">
-                    Today’s Medication &amp; Preparedness Reminders
-                  </p>
-                  <ul className="space-y-2 text-sm text-slate-700 dark:text-slate-300">
-                    {advice.medicationReminders.map((rem, idx) => (
-                      <li key={idx} className="flex items-start gap-2.5">
-                        <Check className="w-4 h-4 text-[var(--accent-primary)] shrink-0 mt-0.5" />
-                        <span>{rem}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                {/* Personal Trigger Forecast Watch */}
-                {advice.triggerExposureBreakdown.length > 0 && (
-                  <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
-                    <p className="text-xs font-semibold text-slate-900 dark:text-white mb-3">
-                      Your Trigger Watch
-                    </p>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {advice.triggerExposureBreakdown.map((item, idx) => (
-                        <div key={idx} className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-baseline justify-between gap-1.5">
-                          <div>
-                            <span className="text-sm font-medium text-slate-900 dark:text-white">
-                              {item.trigger}
-                            </span>
-                            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                              {item.forecastNote}
-                            </p>
-                          </div>
-                          <span
-                            className={`text-xs font-semibold whitespace-nowrap shrink-0 ${getTriggerStatusColor(
-                              item.status
-                            )}`}
-                          >
-                            {item.status} Risk
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        <div className="space-y-6 xl:col-span-7">
+          {/* Forecast advice */}
+          <Card aria-labelledby="advice-title" aria-busy={generating}>
+            <CardHeader>
+              <div className="min-w-0">
+                <CardTitle id="advice-title">Your forecast advice</CardTitle>
+                <CardDescription>
+                  {advice
+                    ? `${advice.city} · updated ${new Date(advice.generatedAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`
+                    : 'Personal guidance for today and the next days.'}
+                </CardDescription>
               </div>
+              {advice && <Badge tone={advice.engine === 'gemini' ? 'info' : 'neutral'}>{advice.engine === 'gemini' ? 'Gemini' : 'Built-in'}</Badge>}
+            </CardHeader>
+            <CardContent>
+              {adviceError && <Alert tone="danger" className="mb-4">{adviceError}</Alert>}
 
-              {/* Day-by-Day Go / Caution / Avoid Outdoors Cards */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-                <div>
-                  <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                    Day-by-Day Outdoor Go / Stay-Indoors Forecast
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Tailored strictly to your saved conditions, allergies, and remembered chat context.
-                  </p>
+              {status === 'loading' || (generating && !advice) ? (
+                <div className="space-y-3" aria-label="Loading advice">
+                  <Skeleton className="h-6 w-3/4" />
+                  <Skeleton className="h-4 w-full" />
+                  <Skeleton className="h-24 w-full" />
                 </div>
-
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {advice.dayByDayForecast.map((day, idx) => {
-                    const vStyle = getVerdictStyle(day.verdict);
-                    const VerdictIcon = vStyle.icon;
-                    return (
-                      <div key={`${day.date}-${idx}`} className="py-5 first:pt-2 last:pb-0 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                              {day.dayLabel}
-                              <span className="ml-2 font-mono text-xs font-normal text-slate-500 dark:text-slate-400">
-                                {day.date}
-                              </span>
-                            </h4>
-                          </div>
-                          <div
-                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md border text-xs font-semibold ${vStyle.surface} ${vStyle.text}`}
-                          >
-                            <VerdictIcon className="w-3.5 h-3.5 shrink-0" />
-                            <span>{day.verdict}</span>
-                          </div>
-                        </div>
-
-                        <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                          {day.summary}
-                        </p>
-
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 text-xs">
-                          <div>
-                            <p className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                              Pack &amp; Carry Checklist
-                            </p>
-                            <ul className="space-y-1 text-slate-600 dark:text-slate-400">
-                              {day.carryChecklist.map((c, cIdx) => (
-                                <li key={cIdx}>· {c}</li>
-                              ))}
-                            </ul>
-                          </div>
-
-                          <div className="space-y-1.5 text-slate-600 dark:text-slate-400">
-                            <p>
-                              <span className="font-semibold text-slate-800 dark:text-slate-200">
-                                Highest-risk window:
-                              </span>{' '}
-                              <span className="font-mono">{day.avoidWindow}</span>
-                            </p>
-                            {day.triggerAlerts.length > 0 && (
-                              <p>
-                                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                                  Active triggers:
-                                </span>{' '}
-                                {day.triggerAlerts.join(' · ')}
-                              </p>
-                            )}
-                            <p>
-                              <span className="font-semibold text-slate-800 dark:text-slate-200">
-                                Indoor alternative:
-                              </span>{' '}
-                              {day.indoorAlternative}
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-4 border-t border-slate-200 dark:border-slate-800 leading-relaxed">
-                  {advice.clinicalDisclaimer}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Personal Health Conditions, Triggers & Medications Selector */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                  My Private Health &amp; Allergy Profile
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Stored only in this browser and never shown on leaderboards or share cards.
-                </p>
-              </div>
-              {profileSaved && (
-                <span className="text-xs text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
-                  <Check className="w-3.5 h-3.5" /> Saved
-                </span>
-              )}
-            </div>
-
-            {/* Conditions */}
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Health Conditions
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {CONDITION_PRESETS.map((item) => {
-                  const active = healthProfile.conditions.includes(item);
-                  return (
-                    <button
-                      key={item}
-                      type="button"
-                      onClick={() => toggleSelection('conditions', item)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
-                        active
-                          ? 'bg-[var(--accent-primary)] text-white border-[var(--accent-primary)]'
-                          : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-400'
-                      }`}
-                    >
-                      {item}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Pollutant / Weather Triggers */}
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Pollutant &amp; Weather Triggers / Allergies
-              </p>
-              <div className="flex flex-wrap gap-2 mb-2.5">
-                {Array.from(new Set([...TRIGGER_PRESETS, ...healthProfile.pollutantTriggers])).map(
-                  (item) => {
-                    const active = healthProfile.pollutantTriggers.includes(item);
-                    return (
-                      <button
-                        key={item}
-                        type="button"
-                        onClick={() => toggleSelection('pollutantTriggers', item)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
-                          active
-                            ? 'bg-[var(--accent-primary)] text-white border-[var(--accent-primary)]'
-                            : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-400'
-                        }`}
-                      >
-                        {item}
-                      </button>
-                    );
+              ) : !advice ? (
+                <EmptyState
+                  icon={HeartPulse}
+                  title="No forecast advice yet"
+                  description="Pick your conditions and triggers below (or tell the chat), then generate advice for the coming days."
+                  action={
+                    <Button variant="primary" size="sm" onClick={handleGenerate} disabled={busy || status !== 'ready'}>
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      Generate forecast
+                    </Button>
                   }
-                )}
-              </div>
-              <div className="flex items-center gap-2 max-w-sm">
-                <input
-                  type="text"
-                  maxLength={60}
-                  value={customTrigger}
-                  onChange={(e) => setCustomTrigger(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      addCustomItem('pollutantTriggers', customTrigger, () => setCustomTrigger(''));
-                    }
-                  }}
-                  placeholder="Add custom allergen (e.g., Pollen, Mold)..."
-                  className="flex-1 px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
                 />
-                <button
-                  type="button"
-                  onClick={() =>
-                    addCustomItem('pollutantTriggers', customTrigger, () => setCustomTrigger(''))
-                  }
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Add
-                </button>
-              </div>
-            </div>
-
-            {/* Medications & Inhalers */}
-            <div>
-              <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                Inhalers, Medications &amp; Protective Gear
-              </p>
-              <div className="flex flex-wrap gap-2 mb-2.5">
-                {Array.from(new Set([...MEDICATION_PRESETS, ...healthProfile.medications])).map(
-                  (item) => {
-                    const active = healthProfile.medications.includes(item);
-                    return (
-                      <button
-                        key={item}
-                        type="button"
-                        onClick={() => toggleSelection('medications', item)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
-                          active
-                            ? 'bg-[var(--accent-primary)] text-white border-[var(--accent-primary)]'
-                            : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-400'
-                        }`}
-                      >
-                        {item}
-                      </button>
-                    );
-                  }
-                )}
-              </div>
-              <div className="flex items-center gap-2 max-w-sm">
-                <input
-                  type="text"
-                  maxLength={80}
-                  value={customMed}
-                  onChange={(e) => setCustomMed(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      addCustomItem('medications', customMed, () => setCustomMed(''));
-                    }
-                  }}
-                  placeholder="Add inhaler or medication name..."
-                  className="flex-1 px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() => addCustomItem('medications', customMed, () => setCustomMed(''))}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Add
-                </button>
-              </div>
-            </div>
-
-            {/* Additional Notes */}
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Personal Schedule or Clinician Guidance Notes
-              </label>
-              <textarea
-                rows={2}
-                maxLength={600}
-                value={healthProfile.additionalNotes}
-                onChange={(e) =>
-                  setHealthProfile({ ...healthProfile, additionalNotes: e.target.value })
-                }
-                placeholder="e.g., I commute by foot at 08:15; doctor advised keeping rescue inhaler on hand when PM2.5 > 50."
-                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-              <button
-                type="button"
-                disabled={savingProfile}
-                onClick={() => handleSaveProfile(false)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                {savingProfile ? 'Saving...' : 'Save Profile'}
-              </button>
-              <button
-                type="button"
-                disabled={savingProfile || generating}
-                onClick={() => handleSaveProfile(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Save &amp; Update Forecast Advice</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Right Column (5 cols): AI Health Memory Bank + Persistent Memory Chat */}
-        <div className="xl:col-span-5 space-y-6">
-          {/* AI Health Memory Bank */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Brain className="w-4 h-4 text-[var(--accent-primary)]" />
-                  <span>What BreatheWise Remembers</span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Automatically learned when you chat about allergies, inhalers, or symptoms—and
-                  applied to every future forecast.
-                </p>
-              </div>
-              <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                {memories.length} saved
-              </span>
-            </div>
-
-            {memories.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400 py-3 border-y border-slate-100 dark:border-slate-800 leading-relaxed">
-                No remembered health facts yet. Mention an allergy, inhaler, or trigger in the chat
-                below (or add one manually) and BreatheWise will remember it automatically.
-              </p>
-            ) : (
-              <ul className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
-                {memories.map((mem) => (
-                  <li key={mem.id} className="py-2.5 flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-900 dark:text-slate-100 leading-relaxed">
-                        {mem.fact}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        {categoryLabel(mem.category)} ·{' '}
-                        {mem.source === 'chat' ? 'Learned from AI chat' : 'Added manually'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteMemory(mem.id)}
-                      className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 shrink-0"
-                      aria-label="Forget this health detail"
-                      title="Forget this health detail"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {/* Manual Memory Add */}
-            <form onSubmit={handleAddManualMemory} className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <select
-                  value={newMemCategory}
-                  onChange={(e) =>
-                    setNewMemCategory(e.target.value as HealthMemoryFact['category'])
-                  }
-                  className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-                >
-                  <option value="allergy_trigger">Allergy / Trigger</option>
-                  <option value="condition">Condition</option>
-                  <option value="medication">Inhaler / Med</option>
-                  <option value="lifestyle_constraint">Routine</option>
-                </select>
-                <input
-                  type="text"
-                  value={newMemFact}
-                  onChange={(e) => setNewMemFact(e.target.value)}
-                  maxLength={180}
-                  placeholder="Add a detail to remember..."
-                  className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-                />
-                <button
-                  type="submit"
-                  disabled={addingMem || newMemFact.trim().length < 4}
-                  className="inline-flex items-center justify-center p-1.5 text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                  aria-label="Save memory"
-                >
-                  <Plus className="w-4 h-4" />
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {/* Health-Memory GenAI Chat */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col h-[500px]">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <div>
-                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                  Chat With Your Health Advisor
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Share allergies or inhaler needs here—saved automatically to memory.
-                </p>
-              </div>
-              <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-            </div>
-
-            <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-3.5" aria-live="polite">
-              {messages.length === 0 ? (
-                <div className="space-y-3">
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Try telling BreatheWise about your triggers or medications so it remembers them
-                    on future high-smog days:
-                  </p>
-                  <div className="space-y-2">
-                    {HEALTH_CHAT_PROMPTS.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        disabled={chatLoading}
-                        onClick={() => handleSendHealthChat(q)}
-                        className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg hover:border-[var(--accent-primary)] transition-colors leading-relaxed"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                </div>
               ) : (
-                messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-                  >
-                    <div
-                      className={`max-w-[92%] rounded-xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${
-                        msg.role === 'user'
-                          ? 'bg-[var(--accent-primary)] text-white'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
-                      }`}
-                    >
-                      {msg.content}
-                    </div>
+                <div className={cn('space-y-6 transition-opacity duration-150', generating && 'opacity-50')}>
+                  <div>
+                    <p className="font-display text-lg font-semibold leading-7 tracking-[-0.01em] text-slate-900 dark:text-white">{advice.headline}</p>
+                    <p className="mt-1.5 text-sm leading-6 text-slate-600 dark:text-slate-400">{advice.overallRiskNote}</p>
+                    {advice.engine === 'offline' && advice.fallbackReason && (
+                      <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                        {advice.fallbackReason}{' '}
+                        <button type="button" onClick={onOpenKeys} className="font-medium text-[var(--accent-strong)] underline-offset-2 hover:underline">
+                          API Keys
+                        </button>
+                      </p>
+                    )}
                   </div>
-                ))
-              )}
-              {chatLoading && (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Checking forecast &amp; updating your private health memory...
-                </p>
-              )}
-              {offlineChatNotice && !chatLoading && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                  Built-in guidance: {offlineChatNotice}{' '}
-                  <button type="button" onClick={onOpenKeys} className="underline font-semibold">
-                    Open API Keys
-                  </button>
-                </p>
-              )}
-            </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSendHealthChat();
-              }}
-              className="p-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2"
-            >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                maxLength={1200}
-                placeholder="e.g., I'm allergic to dust & need my inhaler on high PM2.5 days..."
-                className="flex-1 px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)] focus:border-[var(--accent-primary)]"
-              />
-              <button
-                type="submit"
-                disabled={chatLoading || chatInput.trim().length < 2}
-                className="inline-flex items-center justify-center p-2 text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                aria-label="Send message to health advisor"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-            </form>
-          </div>
+                  {advice.dayByDayForecast.length > 0 && (
+                    <section aria-label="Day by day">
+                      <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Day by day</h3>
+                      <ul className="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-100 dark:divide-slate-800 dark:border-slate-800">
+                        {advice.dayByDayForecast.map((day, idx) => {
+                          const v = VERDICT[day.verdict] ?? VERDICT.Caution;
+                          const Icon = v.icon;
+                          return (
+                            <li key={`${day.date}-${idx}`} className="p-4">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                                  {day.dayLabel} <span className="ml-1 text-xs font-normal text-slate-500 tabular-nums">{day.date}</span>
+                                </p>
+                                <Badge tone={v.tone}>
+                                  <Icon className="h-3 w-3" aria-hidden="true" />
+                                  {day.verdict}
+                                </Badge>
+                              </div>
+                              <p className="mt-1.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400">{day.summary}</p>
+                              <dl className="mt-3 grid gap-3 text-[13px] sm:grid-cols-2">
+                                <div>
+                                  <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">Carry</dt>
+                                  <dd className="mt-0.5 text-slate-700 dark:text-slate-300">{day.carryChecklist.join(' · ') || '—'}</dd>
+                                </div>
+                                <div>
+                                  <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">Riskiest time</dt>
+                                  <dd className="mt-0.5 text-slate-700 tabular-nums dark:text-slate-300">{day.avoidWindow}</dd>
+                                </div>
+                                {day.indoorAlternative && (
+                                  <div className="sm:col-span-2">
+                                    <dt className="text-xs font-medium text-slate-500 dark:text-slate-400">Indoor alternative</dt>
+                                    <dd className="mt-0.5 text-slate-700 dark:text-slate-300">{day.indoorAlternative}</dd>
+                                  </div>
+                                )}
+                              </dl>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </section>
+                  )}
+
+                  <div className="grid gap-6 sm:grid-cols-2">
+                    <section aria-label="Reminders">
+                      <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Reminders</h3>
+                      <ul className="mt-2 space-y-2">
+                        {advice.medicationReminders.map((r, i) => (
+                          <li key={i} className="flex gap-2 text-[13px] leading-5 text-slate-700 dark:text-slate-300">
+                            <Check className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+                            {r}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                    {advice.triggerExposureBreakdown.length > 0 && (
+                      <section aria-label="Trigger watch">
+                        <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Trigger watch</h3>
+                        <ul className="mt-2 space-y-2.5">
+                          {advice.triggerExposureBreakdown.map((t, i) => (
+                            <li key={i} className="text-[13px] leading-5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-slate-900 dark:text-slate-100">{t.trigger}</span>
+                                <Badge tone={t.status === 'High' ? 'danger' : t.status === 'Elevated' ? 'warning' : 'success'}>{t.status}</Badge>
+                              </div>
+                              <p className="mt-0.5 text-slate-500 dark:text-slate-400">{t.forecastNote}</p>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                  </div>
+
+                  <p className="border-t border-slate-100 pt-4 text-xs leading-5 text-slate-500 dark:border-slate-800 dark:text-slate-400">{advice.clinicalDisclaimer}</p>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Health profile */}
+          <Card aria-labelledby="profile-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="profile-title">Health profile</CardTitle>
+                <CardDescription>Stored only on this device. Never shown on leaderboards or share cards.</CardDescription>
+              </div>
+              {dirty && <Badge tone="warning">Unsaved changes</Badge>}
+            </CardHeader>
+            <CardContent className="space-y-6">
+              {status === 'loading' ? (
+                <Skeleton className="h-40 w-full" />
+              ) : (
+                <>
+                  {(Object.keys(PRESETS) as ListField[]).map((field) => (
+                    <fieldset key={field}>
+                      <legend className="text-[13px] font-medium text-slate-700 dark:text-slate-300">{PRESETS[field].label}</legend>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {allItems[field].map((item) => (
+                          <ToggleChip key={item} pressed={draft[field].includes(item)} onToggle={() => toggleItem(field, item)}>
+                            {draft[field].includes(item) && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                            {item}
+                          </ToggleChip>
+                        ))}
+                      </div>
+                      <div className="mt-2 flex max-w-sm gap-2">
+                        <Input
+                          aria-label={PRESETS[field].placeholder}
+                          value={customInputs[field]}
+                          maxLength={PRESETS[field].max}
+                          placeholder={PRESETS[field].placeholder}
+                          onChange={(e) => setCustomInputs((prev) => ({ ...prev, [field]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addCustom(field);
+                            }
+                          }}
+                          className="h-9"
+                        />
+                        <Button size="sm" className="h-9" onClick={() => addCustom(field)} disabled={!customInputs[field].trim()}>
+                          Add
+                        </Button>
+                      </div>
+                    </fieldset>
+                  ))}
+
+                  <Field label="Notes for the advisor" optional hint="For example your commute time or your clinician’s guidance.">
+                    {(p) => (
+                      <Textarea
+                        {...p}
+                        rows={3}
+                        maxLength={600}
+                        value={draft.additionalNotes}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, additionalNotes: e.target.value }))}
+                        placeholder="I walk to the metro at 08:15; my doctor says carry the inhaler when PM2.5 > 50."
+                      />
+                    )}
+                  </Field>
+
+                  <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+                    {dirty && (
+                      <Button variant="ghost" onClick={() => setDraft(saved)} disabled={busy}>
+                        Discard
+                      </Button>
+                    )}
+                    <Button onClick={handleSave} disabled={!dirty || busy}>
+                      {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                      Save profile
+                    </Button>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        <div className="space-y-6 xl:col-span-5">
+          {/* Memory bank */}
+          <Card aria-labelledby="memory-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="memory-title" className="flex items-center gap-2">
+                  <Brain className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                  What BreatheWise remembers
+                </CardTitle>
+                <CardDescription>Learned from chat or added by you, and applied to every forecast.</CardDescription>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums">{memories.length}/100</span>
+            </CardHeader>
+            <CardContent>
+              {status === 'loading' ? (
+                <Skeleton className="h-24 w-full" />
+              ) : memories.length === 0 ? (
+                <p className="rounded-xl bg-slate-50 px-4 py-3 text-[13px] leading-5 text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                  Nothing remembered yet. Mention an allergy or inhaler in the chat, or add one below.
+                </p>
+              ) : (
+                <ul className="max-h-64 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+                  {memories.map((m) => (
+                    <li key={m.id} className="flex items-start justify-between gap-3 py-2.5">
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-medium leading-5 text-slate-900 dark:text-slate-100">{m.fact}</p>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          {CATEGORY_LABEL[m.category]} · {m.source === 'chat' ? 'from chat' : 'added by you'}
+                        </p>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="w-8 shrink-0 px-0"
+                        onClick={() => handleDeleteMemory(m)}
+                        disabled={deletingId === m.id}
+                        aria-label={`Forget: ${m.fact}`}
+                      >
+                        {deletingId === m.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <form onSubmit={handleAddMemory} className="mt-4 space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800" noValidate>
+                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+                  <Select
+                    aria-label="Detail type"
+                    value={memCategory}
+                    onChange={(e) => setMemCategory(e.target.value as HealthMemoryFact['category'])}
+                    className="h-9 w-full sm:w-40 sm:shrink-0"
+                  >
+                    <option value="allergy_trigger">Allergy</option>
+                    <option value="condition">Condition</option>
+                    <option value="medication">Medication</option>
+                    <option value="lifestyle_constraint">Routine</option>
+                  </Select>
+                  <Input
+                    aria-label="Detail to remember"
+                    aria-invalid={memError ? true : undefined}
+                    value={memFact}
+                    maxLength={180}
+                    onChange={(e) => {
+                      setMemFact(e.target.value);
+                      setMemError(null);
+                    }}
+                    placeholder="Detail to remember"
+                    className="h-9 flex-1"
+                  />
+                  <Button type="submit" variant="primary" size="sm" className="h-9 w-9 shrink-0 px-0" disabled={addingMem} aria-label="Add detail">
+                    {addingMem ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Plus className="h-4 w-4" aria-hidden="true" />}
+                  </Button>
+                </div>
+                {memError && (
+                  <p className="text-xs text-red-700 dark:text-red-400" role="alert">
+                    {memError}
+                  </p>
+                )}
+              </form>
+            </CardContent>
+          </Card>
+
+          <ChatPanel
+            title="Ask the health advisor"
+            description="Mention allergies or inhalers and they are remembered automatically."
+            prompts={CHAT_PROMPTS}
+            placeholder="e.g. I’m allergic to dust and need my inhaler on bad days…"
+            onOpenKeys={onOpenKeys}
+            onRemembered={(facts) => setMemories((prev) => [...facts, ...prev.filter((p) => !facts.some((f) => f.id === p.id))])}
+          />
         </div>
       </div>
     </div>

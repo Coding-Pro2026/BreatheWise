@@ -7,6 +7,10 @@
  * server-side secrets. Method names mirror the previous REST client so views stay simple.
  */
 import { z } from 'zod';
+
+// Our CSP forbids eval. Zod otherwise probes `new Function` for a JIT fast path, which strict CSPs
+// report as a violation even though the error is caught. Validation results are identical.
+z.config({ jitless: true });
 import type {
   AiActionPlan,
   AirQualityData,
@@ -302,11 +306,31 @@ function parseData(raw: unknown): LocalData | null {
   return parsed.success ? (parsed.data as unknown as LocalData) : null;
 }
 
+export const RECOVERY_KEY = 'breathewise:data:recovery';
+
+/**
+ * Before falling back to empty data, keep an untouched copy of anything we couldn't read, so a
+ * later save can never silently destroy a user's history. (One copy; the first is kept.)
+ */
+function preserveUnreadable(raw: unknown): void {
+  try {
+    if (readJson<unknown>(RECOVERY_KEY) === null) writeJson(RECOVERY_KEY, { savedAt: new Date().toISOString(), raw });
+  } catch {
+    // storage full: nothing more we can do safely
+  }
+}
+
 /** Reads the latest data from storage (always fresh, so multiple tabs stay consistent). */
 function load(): LocalData {
   const raw = readJson<unknown>(DATA_KEY);
   if (!raw) return emptyData();
-  return parseData(raw) ?? emptyData();
+  const parsed = parseData(raw);
+  const hadUser = typeof raw === 'object' && raw !== null && (raw as { user?: unknown }).user != null;
+  if (!parsed || (hadUser && !parsed.user)) {
+    console.warn('[storage] Saved data could not be fully read; a recovery copy was kept.');
+    preserveUnreadable(raw);
+  }
+  return parsed ?? emptyData();
 }
 
 function save(data: LocalData): void {
@@ -919,11 +943,15 @@ export const api = {
   // ----- Privacy & data portability ----------------------------------------
 
   /** Full backup of this browser's BreatheWise data (API keys are never included). */
-  exportPrivacyData: async (): Promise<Record<string, unknown>> => ({
-    app: 'BreatheWise',
-    exportedAt: new Date().toISOString(),
-    data: load(),
-  }),
+  exportPrivacyData: async (): Promise<Record<string, unknown>> => {
+    const recovery = readJson<unknown>(RECOVERY_KEY);
+    return {
+      app: 'BreatheWise',
+      exportedAt: new Date().toISOString(),
+      data: load(),
+      ...(recovery ? { unreadableDataRecovered: recovery } : {}),
+    };
+  },
 
   /** Restores a backup produced by exportPrivacyData, replacing data in this browser. */
   importPrivacyData: async (raw: unknown): Promise<{ user: UserAccount }> => {
@@ -946,6 +974,7 @@ export const api = {
   /** Erases the profile and all records from this browser; optionally the saved API keys too. */
   deleteAllData: async (options: { includeKeys?: boolean } = {}): Promise<{ ok: boolean }> => {
     removeKey(DATA_KEY);
+    removeKey(RECOVERY_KEY);
     if (options.includeKeys) {
       removeKey(SETTINGS_KEY);
       resetStorageState();

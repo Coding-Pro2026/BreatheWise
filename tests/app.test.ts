@@ -382,3 +382,35 @@ describe('offline advisor', () => {
     assert.deepEqual(extractHealthMemoriesHeuristic('Is it safe to run today?'), []);
   });
 });
+
+describe('browser compatibility', () => {
+  test('no regex lookbehind in app code (breaks whole modules on Safari < 16.4)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(p);
+        else if (/\.(ts|tsx)$/.test(entry.name)) files.push(p);
+      }
+    };
+    walk(path.resolve(import.meta.dirname, '..', 'src'));
+    const offenders = files.filter((f) => /\(\?<[=!]/.test(fs.readFileSync(f, 'utf8')));
+    assert.deepEqual(offenders, []);
+  });
+
+  test('timeoutSignal works when AbortSignal.timeout is missing (older Safari)', async () => {
+    const { timeoutSignal } = await import('../src/lib/net.ts');
+    const original = (AbortSignal as unknown as { timeout?: unknown }).timeout;
+    (AbortSignal as unknown as { timeout?: unknown }).timeout = undefined;
+    try {
+      const signal = timeoutSignal(10);
+      assert.equal(signal.aborted, false);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(signal.aborted, true);
+    } finally {
+      (AbortSignal as unknown as { timeout?: unknown }).timeout = original;
+    }
+  });
+});

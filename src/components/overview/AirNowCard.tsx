@@ -1,4 +1,3 @@
-import React from 'react';
 import { ArrowDownRight, ArrowUpRight, Droplets, Minus, Thermometer, Wind } from 'lucide-react';
 import { formatSpeed, formatTemp, getRiskStyle } from '../../lib/api';
 import { getAqiReading, TONE_STYLES } from '../../lib/aqiScale';

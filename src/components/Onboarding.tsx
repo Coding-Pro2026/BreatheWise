@@ -1,8 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
-import { ArrowRight, HardDrive, KeyRound, MapPin, Moon, ShieldCheck, Sparkles, Sun, Upload, Wind } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { ArrowRight, HardDrive, KeyRound, Loader2, MapPin, Moon, ShieldCheck, Sparkles, Sun, Upload, Wind } from 'lucide-react';
 import { api } from '../lib/api';
+import { errorMessage } from '../lib/errors';
 import { isStoragePersistent } from '../lib/storage';
+import { cn } from '../lib/cn';
+import { Button } from './ui/button';
+import { Field, Input } from './ui/field';
+import { Alert } from './ui/feedback';
 import type { CitySearchResult, UserAccount } from '../types';
 import heroImage from '../assets/images/hero_winter_skyline_1795952689925.jpg';
 
@@ -13,89 +17,118 @@ interface OnboardingProps {
   onReady: (user: UserAccount) => void;
 }
 
-const inputClass =
-  'w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)] focus:border-[var(--accent-primary)]';
-
 export function Onboarding({ theme, notice, onToggleTheme, onReady }: OnboardingProps) {
-  const [displayName, setDisplayName] = useState('');
+  const [name, setName] = useState('');
   const [cityQuery, setCityQuery] = useState('');
-  const [selectedCity, setSelectedCity] = useState<CitySearchResult | null>(null);
+  const [city, setCity] = useState<CitySearchResult | null>(null);
   const [neighborhood, setNeighborhood] = useState('');
   const [suggestions, setSuggestions] = useState<CitySearchResult[]>([]);
-  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
   const [loading, setLoading] = useState<'create' | 'sample' | 'restore' | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [errors, setErrors] = useState<{ name?: string; city?: string }>({});
+  const [formError, setFormError] = useState<string | null>(null);
+  const [heroFailed, setHeroFailed] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const listId = useId();
   const persistent = isStoragePersistent();
 
-  // City autocomplete (debounced) against Open-Meteo geocoding
+  // Debounced city autocomplete
   useEffect(() => {
     const q = cityQuery.trim();
-    if (q.length < 2 || (selectedCity && selectedCity.name === q)) {
+    if (q.length < 2 || (city && city.name === q)) {
       setSuggestions([]);
       return;
     }
     let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      const { cities } = await api.searchCities(q);
-      if (!cancelled) setSuggestions(cities.slice(0, 6));
-    }, 300);
+    const t = window.setTimeout(async () => {
+      try {
+        const { cities } = await api.searchCities(q);
+        if (!cancelled) {
+          setSuggestions(cities.slice(0, 6));
+          setActive(0);
+        }
+      } catch {
+        if (!cancelled) setSuggestions([]);
+      }
+    }, 250);
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(t);
     };
-  }, [cityQuery, selectedCity]);
+  }, [cityQuery, city]);
 
-  const pickCity = (c: CitySearchResult) => {
-    setSelectedCity(c);
+  const pick = (c: CitySearchResult) => {
+    setCity(c);
     setCityQuery(c.name);
-    setShowSuggestions(false);
+    setOpen(false);
+    setErrors((e) => ({ ...e, city: undefined }));
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const onCityKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!open || suggestions.length === 0) {
+      if (e.key === 'ArrowDown' && suggestions.length > 0) setOpen(true);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive((i) => (i + 1) % suggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive((i) => (i - 1 + suggestions.length) % suggestions.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      pick(suggestions[active]);
+    } else if (e.key === 'Escape') {
+      setOpen(false);
+    }
+  };
+
+  const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    const found: typeof errors = {};
+    if (name.trim().length < 2) found.name = 'Enter at least 2 characters.';
+    if (cityQuery.trim().length < 2) found.city = 'Enter your city.';
+    setErrors(found);
+    if (Object.keys(found).length > 0) return;
     setLoading('create');
+    setFormError(null);
     try {
-      const city = selectedCity && selectedCity.name === cityQuery.trim() ? selectedCity : null;
       const { user } = await api.createProfile({
-        displayName,
+        displayName: name,
         cityName: cityQuery,
-        city,
+        city: city && city.name === cityQuery.trim() ? city : null,
         neighborhood: neighborhood.trim() || undefined,
       });
       onReady(user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create your profile.');
-    } finally {
+      setFormError(errorMessage(err, 'Could not create your profile.'));
       setLoading(null);
     }
   };
 
-  const handleSample = async () => {
-    setError(null);
+  const sample = async () => {
     setLoading('sample');
+    setFormError(null);
     try {
       const { user } = await api.createSampleProfile();
       onReady(user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start the sample profile.');
-    } finally {
+      setFormError(errorMessage(err, 'Could not open the sample profile.'));
       setLoading(null);
     }
   };
 
-  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const restore = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setError(null);
     if (file.size > 5 * 1024 * 1024) {
-      setError('Backup file must be smaller than 5 MB.');
+      setFormError('Backup files must be smaller than 5 MB.');
       return;
     }
     setLoading('restore');
+    setFormError(null);
     try {
       let parsed: unknown;
       try {
@@ -106,259 +139,189 @@ export function Onboarding({ theme, notice, onToggleTheme, onReady }: Onboarding
       const { user } = await api.importPrivacyData(parsed);
       onReady(user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not restore this backup.');
-    } finally {
+      setFormError(errorMessage(err, 'Could not restore this backup.'));
       setLoading(null);
     }
   };
 
+  const showList = open && suggestions.length > 0;
+
   return (
-    <div className="min-h-screen grid lg:grid-cols-12 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Editorial left column */}
-      <div className="relative lg:col-span-6 xl:col-span-7 flex flex-col justify-between overflow-hidden bg-slate-900 min-h-[340px] lg:min-h-screen">
-        {!heroImgFailed ? (
-          <img
-            src={heroImage}
-            alt="Winter urban skyline breaking into crisp morning sunlight"
-            onError={() => setHeroImgFailed(true)}
-            className="absolute inset-0 w-full h-full object-cover"
-          />
+    <div className="grid min-h-screen bg-white text-slate-900 lg:grid-cols-12 dark:bg-slate-950 dark:text-slate-100">
+      <div className="relative flex min-h-[320px] flex-col justify-between overflow-hidden bg-slate-900 lg:col-span-6 lg:min-h-screen xl:col-span-7">
+        {!heroFailed ? (
+          <img src={heroImage} alt="" aria-hidden="true" onError={() => setHeroFailed(true)} className="absolute inset-0 h-full w-full object-cover" />
         ) : (
           <div className="absolute inset-0 bg-gradient-to-br from-slate-800 via-slate-900 to-teal-950" />
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/30" />
+        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/50 to-slate-950/30" />
 
-        <div className="relative z-10 flex items-center justify-between px-8 py-6">
-          <div className="flex items-center gap-2.5 text-white">
-            <Wind className="w-5 h-5 text-teal-300" />
-            <span className="font-display font-bold text-lg tracking-tight whitespace-nowrap">BreatheWise</span>
-          </div>
-          <span className="text-xs text-slate-200/90 font-medium">Urban Air Quality Assistant</span>
+        <div className="relative z-10 flex items-center gap-2.5 px-8 py-6 text-white">
+          <Wind className="h-5 w-5 text-teal-300" aria-hidden="true" />
+          <span className="font-display text-lg font-bold tracking-[-0.02em]">BreatheWise</span>
         </div>
 
-        <motion.div
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.35 }}
-          className="relative z-10 px-8 pb-10 pt-16 max-w-2xl"
-        >
-          <p className="text-xs font-medium text-teal-300 mb-3 tracking-wide">
-            Live Air Data · No Sign-Up · Private by Design
-          </p>
-          <h1 className="font-display text-3xl sm:text-4xl xl:text-5xl font-bold text-white leading-tight mb-4" style={{ textWrap: 'balance' }}>
-            Navigate severe winter smog with clarity and measurable impact.
+        <div className="relative z-10 max-w-2xl px-8 pb-10 pt-16">
+          <p className="text-xs font-medium tracking-wide text-teal-300">Live air data · No sign-up · Private by design</p>
+          <h1 className="mt-3 font-display text-3xl font-bold leading-tight tracking-[-0.02em] text-white sm:text-4xl xl:text-5xl" style={{ textWrap: 'balance' }}>
+            Breathe easier through smog season.
           </h1>
-          <p className="text-sm sm:text-base text-slate-200 leading-relaxed max-w-xl mb-8">
-            Live air quality and weather for any city, low-emission daily routines, indoor air strategies, workout
-            exposure scoring, and clean-air challenges. Your data never leaves this browser.
+          <p className="mt-4 max-w-xl text-sm leading-6 text-slate-200 sm:text-base">
+            Live air quality for any city, clear advice on when to go out and open windows, and daily habits that cut pollution. Your data never leaves this browser.
           </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-6 border-t border-white/15 text-slate-200">
-            <div>
-              <p className="text-sm font-semibold text-white">Live Local AQI</p>
-              <p className="text-xs text-slate-300 mt-1">Hourly PM2.5, NO₂, weather and the cleanest ventilation window. No key needed.</p>
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-white">Stays on Your Device</p>
-              <p className="text-xs text-slate-300 mt-1">Health notes, chats and workouts are stored only in this browser.</p>
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-white">Bring Your Own AI</p>
-              <p className="text-xs text-slate-300 mt-1">Works out of the box; add your own Gemini key any time for GenAI answers.</p>
-            </div>
-          </div>
-        </motion.div>
+          <ul className="mt-8 grid gap-6 border-t border-white/15 pt-6 text-slate-200 sm:grid-cols-3">
+            {[
+              ['Live local air', 'Hourly PM2.5, NO₂, weather and the cleanest window to air out. No key needed.'],
+              ['Stays on your device', 'Health notes, chats and workouts are stored only in this browser.'],
+              ['Bring your own AI', 'Works out of the box; add your own Gemini key any time.'],
+            ].map(([t, d]) => (
+              <li key={t}>
+                <p className="text-sm font-semibold text-white">{t}</p>
+                <p className="mt-1 text-xs leading-5 text-slate-300">{d}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
 
-      {/* Get-started column */}
-      <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-between px-6 py-8 sm:px-12 lg:px-14 bg-white dark:bg-slate-950">
-        <div className="flex items-center justify-end">
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors whitespace-nowrap"
-            aria-label="Toggle color theme"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            <span>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
-          </button>
+      <div className="flex flex-col px-6 py-8 sm:px-12 lg:col-span-6 lg:px-14 xl:col-span-5">
+        <div className="flex justify-end">
+          <Button variant="ghost" size="sm" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
+            {theme === 'dark' ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
+            {theme === 'dark' ? 'Light' : 'Dark'}
+          </Button>
         </div>
 
-        <div className="my-auto py-8 max-w-md w-full mx-auto">
-          <div className="mb-6">
-            <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">Set up your private workspace</h2>
-            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1.5">
-              No account or password needed. Everything is saved in this browser.
-            </p>
+        <main className="mx-auto my-auto w-full max-w-md py-8">
+          <h2 className="font-display text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-white">Set up your workspace</h2>
+          <p className="mt-1.5 text-sm leading-6 text-slate-600 dark:text-slate-400">No account or password. Everything is saved in this browser.</p>
+
+          <div className="mt-6 space-y-3">
+            {notice && <Alert tone="info">{notice}</Alert>}
+            {!persistent && <Alert tone="warning">This browser is blocking site storage (for example private mode), so your data will be lost when you close the tab.</Alert>}
+            {formError && <Alert tone="danger">{formError}</Alert>}
           </div>
 
-          {notice && !error && (
-            <div role="status" className="mb-4 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
-              {notice}
-            </div>
-          )}
-          {!persistent && (
-            <div role="status" className="mb-4 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
-              This browser is blocking site storage (for example, private mode), so your data will be lost when you close the tab.
-            </div>
-          )}
-          {error && (
-            <div role="alert" className="mb-4 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-              {error}
-            </div>
-          )}
-
-          <form onSubmit={handleCreate} className="space-y-4">
-            <div>
-              <label htmlFor="onb-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Your name (shown only on your device and share cards)
-              </label>
-              <input
-                id="onb-name"
-                type="text"
-                required
-                minLength={2}
-                maxLength={60}
-                autoComplete="name"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Priya Sharma"
-                className={inputClass}
-              />
-            </div>
-
-            <div className="relative">
-              <label htmlFor="onb-city" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                City
-              </label>
-              <div className="relative">
-                <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="onb-city"
-                  type="text"
-                  required
-                  minLength={2}
-                  maxLength={80}
-                  autoComplete="off"
-                  value={cityQuery}
-                  onFocus={() => setShowSuggestions(true)}
-                  onBlur={() => window.setTimeout(() => setShowSuggestions(false), 150)}
+          <form onSubmit={create} noValidate className="mt-6 space-y-4">
+            <Field label="Your name" hint="Shown only on this device and on cards you choose to share." error={errors.name}>
+              {(p) => (
+                <Input
+                  {...p}
+                  autoComplete="name"
+                  maxLength={60}
+                  value={name}
                   onChange={(e) => {
-                    setCityQuery(e.target.value);
-                    setSelectedCity(null);
-                    setShowSuggestions(true);
+                    setName(e.target.value);
+                    setErrors((er) => ({ ...er, name: undefined }));
                   }}
-                  placeholder="Start typing, e.g. London"
-                  className={`${inputClass} pl-9`}
-                  role="combobox"
-                  aria-expanded={showSuggestions && suggestions.length > 0}
-                  aria-controls="onb-city-list"
-                  aria-autocomplete="list"
+                  placeholder="Priya Sharma"
                 />
-              </div>
-              {showSuggestions && suggestions.length > 0 && (
-                <ul
-                  id="onb-city-list"
-                  role="listbox"
-                  className="absolute z-20 mt-1 w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-lg overflow-hidden max-h-60 overflow-y-auto"
-                >
-                  {suggestions.map((c) => (
-                    <li key={`${c.name}-${c.latitude}-${c.longitude}`} role="option" aria-selected={false}>
-                      <button
-                        type="button"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          pickCity(c);
-                        }}
-                        className="w-full text-left px-3 py-2 text-sm hover:bg-slate-50 dark:hover:bg-slate-800 flex justify-between gap-2"
-                      >
-                        <span className="truncate">
-                          {c.name}
-                          {c.admin1 ? `, ${c.admin1}` : ''}
-                        </span>
-                        <span className="text-xs text-slate-500 shrink-0">{c.country}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
               )}
-            </div>
+            </Field>
 
-            <div>
-              <label htmlFor="onb-neighborhood" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Neighborhood <span className="text-slate-400 font-normal">(optional)</span>
-              </label>
-              <input
-                id="onb-neighborhood"
-                type="text"
-                maxLength={80}
-                value={neighborhood}
-                onChange={(e) => setNeighborhood(e.target.value)}
-                placeholder="Central District"
-                className={inputClass}
-              />
-            </div>
+            <Field label="City" error={errors.city}>
+              {(p) => (
+                <div className="relative">
+                  <MapPin className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                  <Input
+                    {...p}
+                    role="combobox"
+                    aria-expanded={showList}
+                    aria-controls={listId}
+                    aria-autocomplete="list"
+                    aria-activedescendant={showList ? `${listId}-${active}` : undefined}
+                    autoComplete="off"
+                    maxLength={80}
+                    value={cityQuery}
+                    onFocus={() => setOpen(true)}
+                    onBlur={() => window.setTimeout(() => setOpen(false), 120)}
+                    onKeyDown={onCityKey}
+                    onChange={(e) => {
+                      setCityQuery(e.target.value);
+                      setCity(null);
+                      setOpen(true);
+                      setErrors((er) => ({ ...er, city: undefined }));
+                    }}
+                    placeholder="Start typing, e.g. London"
+                    className="pl-9"
+                  />
+                  {showList && (
+                    <ul
+                      id={listId}
+                      role="listbox"
+                      aria-label="City suggestions"
+                      className="absolute z-20 mt-1.5 max-h-64 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-[0_12px_32px_-8px_rgba(15,23,42,0.2)] dark:border-slate-700 dark:bg-slate-900"
+                    >
+                      {suggestions.map((c, i) => (
+                        <li
+                          key={`${c.name}-${c.latitude}-${c.longitude}`}
+                          id={`${listId}-${i}`}
+                          role="option"
+                          aria-selected={i === active}
+                          onMouseEnter={() => setActive(i)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            pick(c);
+                          }}
+                          className={cn('flex cursor-pointer justify-between gap-2 rounded-lg px-3 py-2 text-sm', i === active && 'bg-slate-100 dark:bg-slate-800')}
+                        >
+                          <span className="truncate">
+                            {c.name}
+                            {c.admin1 ? `, ${c.admin1}` : ''}
+                          </span>
+                          <span className="shrink-0 text-xs text-slate-500">{c.country}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </Field>
 
-            <button
-              type="submit"
-              disabled={loading !== null}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors"
-            >
-              <span>{loading === 'create' ? 'Finding live air data...' : 'Create My Profile'}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            <Field label="Neighborhood" optional>
+              {(p) => <Input {...p} maxLength={80} value={neighborhood} onChange={(e) => setNeighborhood(e.target.value)} placeholder="Central District" />}
+            </Field>
+
+            <Button type="submit" variant="primary" className="w-full" disabled={loading !== null}>
+              {loading === 'create' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+              {loading === 'create' ? 'Setting up…' : 'Create my profile'}
+              {loading !== 'create' && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
+            </Button>
           </form>
 
-          <div className="flex items-center gap-3 my-5">
+          <div className="my-6 flex items-center gap-3" aria-hidden="true">
             <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            <span className="text-xs text-slate-500 dark:text-slate-400">or</span>
+            <span className="text-xs text-slate-500">or</span>
             <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={handleSample}
-              disabled={loading !== null}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors"
-            >
-              <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-              <span>{loading === 'sample' ? 'Loading...' : 'Explore Sample Data'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => fileRef.current?.click()}
-              disabled={loading !== null}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors"
-            >
-              <Upload className="w-4 h-4" />
-              <span>{loading === 'restore' ? 'Restoring...' : 'Restore a Backup'}</span>
-            </button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept="application/json,.json"
-              className="hidden"
-              onChange={handleRestore}
-              aria-label="Restore a BreatheWise backup file"
-            />
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Button onClick={sample} disabled={loading !== null}>
+              {loading === 'sample' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />}
+              Explore sample data
+            </Button>
+            <Button onClick={() => fileRef.current?.click()} disabled={loading !== null}>
+              {loading === 'restore' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Upload className="h-4 w-4" aria-hidden="true" />}
+              Restore a backup
+            </Button>
+            <input ref={fileRef} type="file" accept="application/json,.json" className="hidden" onChange={restore} aria-label="Choose a BreatheWise backup file" />
           </div>
-        </div>
+        </main>
 
-        <div className="space-y-2 text-xs text-slate-500 dark:text-slate-400 pt-4 border-t border-slate-200 dark:border-slate-800">
-          <p className="flex items-start gap-2">
-            <HardDrive className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-            <span>Your profile, health notes and workouts are stored only in this browser. Export a backup any time from Privacy &amp; Theme.</span>
-          </p>
-          <p className="flex items-start gap-2">
-            <KeyRound className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-            <span>Optional: add your own Gemini API key in the API Keys tab. It is sent only to Google, never to us.</span>
-          </p>
-          <p className="flex items-start gap-2">
-            <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-            <span>Live air quality and weather come from Open-Meteo and need no key.</span>
-          </p>
-        </div>
+        <ul className="space-y-2 border-t border-slate-200 pt-4 text-xs leading-5 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <li className="flex gap-2">
+            <HardDrive className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+            Data is stored only in this browser. Export a backup any time from Privacy &amp; Display.
+          </li>
+          <li className="flex gap-2">
+            <KeyRound className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+            Optional: add your own Gemini key in API Keys. It is sent only to Google.
+          </li>
+          <li className="flex gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+            Live air quality and weather come from Open-Meteo and need no key.
+          </li>
+        </ul>
       </div>
     </div>
   );

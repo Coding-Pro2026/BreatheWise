@@ -1,4 +1,3 @@
-import React from 'react';
 import { rankPollutants } from '../../lib/guidance';
 import { cn } from '../../lib/cn';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card';
