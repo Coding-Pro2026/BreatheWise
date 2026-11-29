@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowRight, HardDrive, KeyRound, Loader2, MapPin, Moon, ShieldCheck, Sparkles, Sun, Upload, Wind } from 'lucide-react';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/errors';
@@ -246,14 +247,15 @@ export function Onboarding({ theme, notice, onToggleTheme, onReady }: Onboarding
                     className="pl-9"
                   />
                   {showList && (
-                    <ul
+                    <div
                       id={listId}
                       role="listbox"
                       aria-label="City suggestions"
                       className="absolute z-20 mt-1.5 max-h-64 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-[0_12px_32px_-8px_rgba(15,23,42,0.2)] dark:border-slate-700 dark:bg-slate-900"
                     >
                       {suggestions.map((c, i) => (
-                        <li
+                        // biome-ignore lint/a11y/useFocusableInteractive: combobox pattern — focus stays in the input and the active option is conveyed via aria-activedescendant
+                        <div
                           key={`${c.name}-${c.latitude}-${c.longitude}`}
                           id={`${listId}-${i}`}
                           role="option"
@@ -269,10 +271,10 @@ export function Onboarding({ theme, notice, onToggleTheme, onReady }: Onboarding
                             {c.name}
                             {c.admin1 ? `, ${c.admin1}` : ''}
                           </span>
-                          <span className="shrink-0 text-xs text-slate-500">{c.country}</span>
-                        </li>
+                          <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">{c.country}</span>
+                        </div>
                       ))}
-                    </ul>
+                    </div>
                   )}
                 </div>
               )}
@@ -291,7 +293,7 @@ export function Onboarding({ theme, notice, onToggleTheme, onReady }: Onboarding
 
           <div className="my-6 flex items-center gap-3" aria-hidden="true">
             <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            <span className="text-xs text-slate-500">or</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">or</span>
             <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
           </div>
 

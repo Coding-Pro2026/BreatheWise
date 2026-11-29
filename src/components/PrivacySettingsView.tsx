@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Download, Loader2, Trash2, Upload } from 'lucide-react';
 import { api } from '../lib/api';
 import { downloadJson } from '../lib/download';
@@ -264,6 +265,7 @@ export function PrivacySettingsView({ user, onUserUpdated, onDataErased, onResto
                   {ACCENTS.map((a, i) => {
                     const selected = a.id === prefs.accent;
                     return (
+                      // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA APG radio group (roving tabindex + arrow keys) on a styled button; equivalent semantics to a native radio
                       <button
                         key={a.id}
                         ref={(el) => {

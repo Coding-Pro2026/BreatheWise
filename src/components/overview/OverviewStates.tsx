@@ -55,7 +55,7 @@ export function OverviewError({ message, onRetry, retrying }: { message: string;
   return (
     <Card role="alert" className="flex flex-col items-center px-6 py-16 text-center">
       <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-800">
-        <CloudOff className="h-5 w-5 text-slate-500" aria-hidden="true" />
+        <CloudOff className="h-5 w-5 text-slate-500 dark:text-slate-400" aria-hidden="true" />
       </span>
       <h2 className="mt-4 font-display text-lg font-semibold tracking-[-0.01em] text-slate-900 dark:text-white">Live air data is unavailable</h2>
       <p className="mt-1.5 max-w-md text-sm leading-6 text-slate-600 dark:text-slate-400">{message}</p>

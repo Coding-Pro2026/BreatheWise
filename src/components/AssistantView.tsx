@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Check, Leaf, Loader2, Plus, RotateCcw, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/errors';
 import { cn } from '../lib/cn';
+import { describeCo2 } from '../lib/impact';
+import { keyed } from '../lib/keys';
 import { ChatPanel } from './common/ChatPanel';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -353,8 +356,8 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                 </CardHeader>
                 <CardContent>
                   <ol className="relative space-y-5 border-l border-slate-200 pl-5 dark:border-slate-700">
-                    {plan.dailyRoutines.map((r, i) => (
-                      <li key={`${r.timeWindow}-${i}`} className="relative">
+                    {keyed(plan.dailyRoutines, (r) => `${r.timeWindow}|${r.title}`).map(({ key, item: r }) => (
+                      <li key={key} className="relative">
                         <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-[var(--accent-primary)] dark:border-slate-900" aria-hidden="true" />
                         <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{r.timeWindow}</p>
                         <h3 className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-white">{r.title}</h3>
@@ -365,6 +368,7 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                         <div className="mt-2 flex flex-wrap gap-2">
                           {r.exposureReductionPct > 0 && <Badge tone="success">−{r.exposureReductionPct}% exposure</Badge>}
                           {r.co2SavedKg > 0 && <Badge>{r.co2SavedKg} kg CO₂e</Badge>}
+                          {r.co2SavedKg > 0 && <span className="self-center text-xs text-slate-500 dark:text-slate-400">{describeCo2(r.co2SavedKg)}</span>}
                         </div>
                       </li>
                     ))}
@@ -393,8 +397,8 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                     <p className="text-[13px] text-slate-500 dark:text-slate-400">No {filter.toLowerCase()} fixes in today’s plan. Try another cost level.</p>
                   ) : (
                     <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {hacks.map((h, i) => (
-                        <li key={`${h.title}-${i}`} className="py-4 first:pt-0 last:pb-0">
+                      {keyed(hacks, (h) => h.title).map(({ key, item: h }) => (
+                        <li key={key} className="py-4 first:pt-0 last:pb-0">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{h.title}</h3>
                             <div className="flex gap-1.5">
@@ -403,8 +407,8 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                             </div>
                           </div>
                           <ol className="mt-2 list-decimal space-y-1 pl-5 text-[13px] leading-5 text-slate-700 dark:text-slate-300">
-                            {h.steps.map((s, si) => (
-                              <li key={si}>{s}</li>
+                            {keyed(h.steps, (s) => s).map(({ key, item: s }) => (
+                              <li key={key}>{s}</li>
                             ))}
                           </ol>
                           <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">{h.scienceExplanation}</p>
@@ -424,11 +428,11 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                 </CardHeader>
                 <CardContent>
                   <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {plan.sustainableAlternatives.map((a, i) => (
-                      <li key={i} className="flex flex-col gap-1 py-3 first:pt-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                    {keyed(plan.sustainableAlternatives, (a) => `${a.currentHabit}|${a.sustainableAlternative}`).map(({ key, item: a }) => (
+                      <li key={key} className="flex flex-col gap-1 py-3 first:pt-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                         <div>
                           <p className="text-sm font-medium text-slate-900 dark:text-white">
-                            {a.currentHabit} <span className="text-slate-400">→</span> {a.sustainableAlternative}
+                            {a.currentHabit} <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">→</span> {a.sustainableAlternative}
                           </p>
                           <p className="mt-0.5 text-[13px] leading-5 text-slate-500 dark:text-slate-400">{a.communityImpact}</p>
                         </div>
@@ -443,8 +447,9 @@ export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdde
                       <div>
                         <p className="text-sm font-semibold text-slate-900 dark:text-white">{plan.suggestedChallenge.title}</p>
                         <p className="mt-0.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400">{plan.suggestedChallenge.description}</p>
-                        <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                        <p className="mt-1 text-xs text-slate-500 tabular-nums dark:text-slate-400">
                           +{plan.suggestedChallenge.points} pts · {plan.suggestedChallenge.co2SavedKg} kg CO₂e
+                          {plan.suggestedChallenge.co2SavedKg > 0 && ` (${describeCo2(plan.suggestedChallenge.co2SavedKg)})`}
                         </p>
                       </div>
                     </div>

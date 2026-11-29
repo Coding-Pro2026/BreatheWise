@@ -414,3 +414,25 @@ describe('browser compatibility', () => {
     }
   });
 });
+
+describe('stored data parse cache', () => {
+  test('sees writes from other tabs and is not corrupted by caller mutation', async () => {
+    await samplePlusKey();
+    const first = await api.getProfile();
+    assert.ok(first);
+    first.displayName = 'Mutated by caller';
+    assert.notEqual((await api.getProfile())?.displayName, 'Mutated by caller');
+
+    // Simulate another tab rewriting storage
+    const raw = JSON.parse(storage.getItem(DATA_KEY) as string);
+    raw.user.displayName = 'Renamed elsewhere';
+    storage.setItem(DATA_KEY, JSON.stringify(raw));
+    assert.equal((await api.getProfile())?.displayName, 'Renamed elsewhere');
+  });
+
+  test('corrupt JSON is preserved for recovery instead of silently discarded', async () => {
+    storage.setItem(DATA_KEY, '{"version":1,"user":');
+    assert.equal(await api.getProfile(), null);
+    assert.ok(storage.getItem('breathewise:data:recovery'));
+  });
+});

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Bluetooth, BluetoothOff, FileUp, Loader2, Plus, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { api, formatDistance } from '../lib/api';
 import { parseGpx } from '../lib/gpx';

@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Brain, Check, CheckCircle2, HeartPulse, Loader2, Plus, RotateCcw, ShieldAlert, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { errorMessage } from '../lib/errors';
 import { cn } from '../lib/cn';
+import { keyed } from '../lib/keys';
 import { ChatPanel } from './common/ChatPanel';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -195,10 +197,9 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
 
   const allItems = useMemo(
     () =>
-      (Object.keys(PRESETS) as ListField[]).reduce(
-        (acc, f) => ({ ...acc, [f]: Array.from(new Set([...PRESETS[f].items, ...draft[f]])) }),
-        {} as Record<ListField, string[]>
-      ),
+      Object.fromEntries(
+        (Object.keys(PRESETS) as ListField[]).map((f) => [f, Array.from(new Set([...PRESETS[f].items, ...draft[f]]))])
+      ) as Record<ListField, string[]>,
     [draft]
   );
 
@@ -252,7 +253,7 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
               {adviceError && <Alert tone="danger" className="mb-4">{adviceError}</Alert>}
 
               {status === 'loading' || (generating && !advice) ? (
-                <div className="space-y-3" aria-label="Loading advice">
+                <div className="space-y-3" role="status" aria-label="Loading advice">
                   <Skeleton className="h-6 w-3/4" />
                   <Skeleton className="h-4 w-full" />
                   <Skeleton className="h-24 w-full" />
@@ -288,14 +289,14 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
                     <section aria-label="Day by day">
                       <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Day by day</h3>
                       <ul className="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-100 dark:divide-slate-800 dark:border-slate-800">
-                        {advice.dayByDayForecast.map((day, idx) => {
+                        {keyed(advice.dayByDayForecast, (d) => `${d.date}|${d.dayLabel}`).map(({ key, item: day }) => {
                           const v = VERDICT[day.verdict] ?? VERDICT.Caution;
                           const Icon = v.icon;
                           return (
-                            <li key={`${day.date}-${idx}`} className="p-4">
+                            <li key={key} className="p-4">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                                  {day.dayLabel} <span className="ml-1 text-xs font-normal text-slate-500 tabular-nums">{day.date}</span>
+                                  {day.dayLabel} <span className="ml-1 text-xs font-normal text-slate-500 tabular-nums dark:text-slate-400">{day.date}</span>
                                 </p>
                                 <Badge tone={v.tone}>
                                   <Icon className="h-3 w-3" aria-hidden="true" />
@@ -330,8 +331,8 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
                     <section aria-label="Reminders">
                       <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Reminders</h3>
                       <ul className="mt-2 space-y-2">
-                        {advice.medicationReminders.map((r, i) => (
-                          <li key={i} className="flex gap-2 text-[13px] leading-5 text-slate-700 dark:text-slate-300">
+                        {keyed(advice.medicationReminders, (r) => r).map(({ key, item: r }) => (
+                          <li key={key} className="flex gap-2 text-[13px] leading-5 text-slate-700 dark:text-slate-300">
                             <Check className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
                             {r}
                           </li>
@@ -342,8 +343,8 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
                       <section aria-label="Trigger watch">
                         <h3 className="text-[13px] font-semibold text-slate-900 dark:text-white">Trigger watch</h3>
                         <ul className="mt-2 space-y-2.5">
-                          {advice.triggerExposureBreakdown.map((t, i) => (
-                            <li key={i} className="text-[13px] leading-5">
+                          {keyed(advice.triggerExposureBreakdown, (t) => t.trigger).map(({ key, item: t }) => (
+                            <li key={key} className="text-[13px] leading-5">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-medium text-slate-900 dark:text-slate-100">{t.trigger}</span>
                                 <Badge tone={t.status === 'High' ? 'danger' : t.status === 'Elevated' ? 'warning' : 'success'}>{t.status}</Badge>
@@ -450,7 +451,7 @@ export function HealthAdviceView({ user, onOpenKeys }: HealthAdviceViewProps) {
                 </CardTitle>
                 <CardDescription>Learned from chat or added by you, and applied to every forecast.</CardDescription>
               </div>
-              <span className="text-xs text-slate-500 tabular-nums">{memories.length}/100</span>
+              <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">{memories.length}/100</span>
             </CardHeader>
             <CardContent>
               {status === 'loading' ? (

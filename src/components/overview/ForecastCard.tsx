@@ -27,7 +27,7 @@ function ChartTooltip({ active, payload, label, unit }: { active?: boolean; payl
     <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 shadow-md dark:border-slate-700 dark:bg-slate-900">
       <p className="text-xs text-slate-500 dark:text-slate-400">{label}</p>
       <p className="text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
-        {payload[0].value} <span className="font-normal text-slate-500">{unit}</span>
+        {payload[0].value} <span className="font-normal text-slate-500 dark:text-slate-400">{unit}</span>
       </p>
     </div>
   );
@@ -86,7 +86,7 @@ export function ForecastCard({ airQuality, aqiScale, isDark, onOpenTrends, class
           <div className="flex h-[240px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 text-center dark:border-slate-700">
             <LineChart className="h-5 w-5 text-slate-400" aria-hidden="true" />
             <p className="text-sm font-medium text-slate-700 dark:text-slate-300">No hourly forecast available</p>
-            <p className="max-w-xs text-[13px] text-slate-500">Open-Meteo didn’t return forecast hours for this location. Current readings are still up to date.</p>
+            <p className="max-w-xs text-[13px] text-slate-500 dark:text-slate-400">Open-Meteo didn’t return forecast hours for this location. Current readings are still up to date.</p>
           </div>
         ) : (
           <>

@@ -20,6 +20,10 @@ interface SocialShareViewProps {
 
 const DEFAULT_HEADLINE = 'Cutting winter smog one daily habit at a time.';
 
+function plural(n: number, word: string): string {
+  return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+}
+
 export function SocialShareView({ user, airQuality, currentRank }: SocialShareViewProps) {
   const toast = useToast();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -34,7 +38,6 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
   const identity = user.privacy.anonymousMode ? user.anonymousHandle : user.displayName;
   const location = user.privacy.shareNeighborhoodOnCard ? `${user.profile.neighborhood}, ${user.profile.city}` : user.profile.city;
   const showRank = user.privacy.leaderboardOptIn && currentRank !== null;
-  const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
   const caption = `${headline.trim() || DEFAULT_HEADLINE} ${plural(user.completedChallengesCount, 'clean-air action')}, ${plural(user.points, 'point')} and ${user.co2SavedKg.toFixed(
     1
   )} kg CO₂e avoided${showRank ? `, #${currentRank} in the BreatheWise community` : ''} in ${location}. #CleanAir #BreatheWise`;
@@ -59,6 +62,7 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
     };
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fontsReady is a deliberate trigger — redraw once web fonts finish loading
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;

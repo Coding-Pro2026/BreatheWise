@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import type React from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, CloudSun, ExternalLink, Eye, EyeOff, Loader2, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
 import { DEFAULT_GEMINI_MODEL, testGeminiKey } from '../lib/ai';
 import { testOpenMeteoConnection } from '../lib/airQuality';
@@ -35,12 +36,23 @@ function StatusLine({ status }: { status: Status }) {
   );
 }
 
-function SecretInput({ value, onChange, placeholder, label, ...rest }: { value: string; onChange: (v: string) => void; placeholder: string; label: string } & Record<string, unknown>) {
+interface SecretInputProps {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  /** Used in the show/hide button's accessible name. */
+  label: string;
+  'aria-describedby'?: string;
+  'aria-invalid'?: boolean;
+}
+
+function SecretInput({ value, onChange, placeholder, label, ...aria }: SecretInputProps) {
   const [visible, setVisible] = useState(false);
   return (
     <div className="relative">
       <Input
-        {...rest}
+        {...aria}
         type={visible ? 'text' : 'password'}
         autoComplete="off"
         spellCheck={false}
@@ -53,7 +65,7 @@ function SecretInput({ value, onChange, placeholder, label, ...rest }: { value: 
       <button
         type="button"
         onClick={() => setVisible((v) => !v)}
-        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] dark:hover:bg-slate-800 dark:hover:text-slate-200"
+        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] dark:hover:bg-slate-800 dark:hover:text-slate-200"
         aria-label={visible ? `Hide ${label}` : `Show ${label}`}
         aria-pressed={visible}
       >
@@ -150,7 +162,7 @@ export function ApiKeysView() {
     setMeteo({ kind: 'ok', message: r.message });
   };
 
-  const useFreeTier = async () => {
+  const switchToFreeTier = async () => {
     if (!save({ openMeteoApiKey: '' })) return;
     setMeteo({ kind: 'testing', message: 'Switching to the free tier…' });
     const r = await testOpenMeteoConnection('');
@@ -282,7 +294,7 @@ export function ApiKeysView() {
                   {meteoDraft.trim() ? 'Test & save' : 'Test connection'}
                 </Button>
                 {settings.openMeteoApiKey && (
-                  <Button variant="ghost" onClick={useFreeTier} disabled={meteo.kind === 'testing'}>
+                  <Button variant="ghost" onClick={switchToFreeTier} disabled={meteo.kind === 'testing'}>
                     Use free tier
                   </Button>
                 )}

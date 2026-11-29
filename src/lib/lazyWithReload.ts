@@ -7,6 +7,7 @@ const RELOAD_FLAG = 'breathewise:chunk-reload';
  * code-split chunks that no longer exist. Retry once, then reload the page once to pick up the
  * new build (guarded so it can never loop).
  */
+// biome-ignore lint/suspicious/noExplicitAny: mirrors React.lazy's own signature (`T extends ComponentType<any>`); narrower types reject class components
 export function lazyWithReload<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>) {
   return lazy(async () => {
     try {

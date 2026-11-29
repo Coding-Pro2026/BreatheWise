@@ -8,14 +8,18 @@
 }
 
 :root {
-  --accent-primary: #0d9488;
-  --accent-hover: #0f766e;
+  /* Accent fills meet WCAG AA (>= 4.5:1) against --accent-on in every theme/accent combination */
+  --accent-on: #ffffff;
+  --accent-primary: #0f766e;
+  --accent-hover: #115e59;
   --accent-soft: #ccfbf1;
   --accent-strong: #115e59;
   --accent-ring: rgba(13, 148, 136, 0.35);
 }
 
 .dark {
+  /* Dark-mode accents are bright, so text on them is near-black */
+  --accent-on: #020617;
   --accent-primary: #14b8a6;
   --accent-hover: #2dd4bf;
   --accent-soft: rgba(20, 184, 166, 0.16);
@@ -81,6 +85,7 @@ h1, h2, h3, h4, .font-display {
   font-variant-numeric: tabular-nums;
 }
 
+/* biome-ignore-start lint/complexity/noImportantStyles: reduced-motion overrides must beat every component-level animation/transition utility */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -97,6 +102,7 @@ h1, h2, h3, h4, .font-display {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
 }
+/* biome-ignore-end lint/complexity/noImportantStyles: end of reduced-motion overrides */
 
 /* Motion primitives (only applied via motion-safe: utilities, so reduced motion is respected) */
 @keyframes fadeIn {

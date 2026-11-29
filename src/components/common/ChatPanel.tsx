@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Loader2, MessageSquare, RotateCcw, Send, Trash2 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { errorMessage } from '../../lib/errors';
@@ -57,6 +58,7 @@ export function ChatPanel({ title, description, prompts, placeholder, onOpenKeys
   }, [load]);
 
   // Keep the newest message in view (scrolls the panel only, never the page)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: deliberate triggers — scroll when a message arrives or the typing indicator appears
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -130,7 +132,7 @@ export function ChatPanel({ title, description, prompts, placeholder, onOpenKeys
 
       <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-4" aria-live="polite" aria-busy={sending || status === 'loading'}>
         {status === 'loading' && (
-          <div className="space-y-3" aria-label="Loading conversation">
+          <div className="space-y-3" role="status" aria-label="Loading conversation">
             <Skeleton className="ml-auto h-10 w-2/3" />
             <Skeleton className="h-20 w-5/6" />
           </div>
@@ -171,14 +173,14 @@ export function ChatPanel({ title, description, prompts, placeholder, onOpenKeys
               className={cn(
                 'max-w-[88%] whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-sm leading-6',
                 m.role === 'user'
-                  ? 'rounded-br-md bg-[var(--accent-primary)] text-white'
+                  ? 'rounded-br-md bg-[var(--accent-primary)] text-[var(--accent-on)]'
                   : 'rounded-bl-md bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100'
               )}
             >
               <span className="sr-only">{m.role === 'user' ? 'You said: ' : 'Advisor replied: '}</span>
               {m.content}
             </div>
-            <span className="mt-1 px-1 text-[11px] text-slate-400 tabular-nums">
+            <span className="mt-1 px-1 text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
               {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
             </span>
           </div>
@@ -227,13 +229,13 @@ export function ChatPanel({ title, description, prompts, placeholder, onOpenKeys
             onKeyDown={onKeyDown}
             placeholder={placeholder}
             aria-describedby={`${inputId}-hint`}
-            className="max-h-32 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+            className="max-h-32 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-slate-900 placeholder:text-slate-500 focus:outline-none dark:text-slate-100"
           />
           <Button type="submit" variant="primary" size="sm" className="h-9 w-9 px-0" disabled={sending || input.trim().length < 2} aria-label="Send message">
             {sending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Send className="h-4 w-4" aria-hidden="true" />}
           </Button>
         </div>
-        <p id={`${inputId}-hint`} className="mt-1.5 flex justify-between px-1 text-[11px] text-slate-400">
+        <p id={`${inputId}-hint`} className="mt-1.5 flex justify-between px-1 text-[11px] text-slate-500 dark:text-slate-400">
           <span>Enter to send · Shift+Enter for a new line</span>
           {remaining < 200 && <span className="tabular-nums">{remaining} left</span>}
         </p>

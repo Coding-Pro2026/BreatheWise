@@ -1,4 +1,5 @@
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { lazyWithReload } from './lib/lazyWithReload';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -84,7 +85,7 @@ const ALL_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 
 function ViewFallback() {
   return (
-    <div className="space-y-6" aria-busy="true" aria-label="Loading screen">
+    <div className="space-y-6" role="status" aria-busy="true" aria-label="Loading screen">
       <Skeleton className="h-8 w-56" />
       <Skeleton className="h-40 w-full rounded-2xl" />
       <Skeleton className="h-64 w-full rounded-2xl" />
@@ -211,41 +212,51 @@ function AppShell() {
     }
   }, []);
 
-  // Self-healing: whenever there is a profile but no air data for its city (first load, city
-  // change, backup restore, another tab...), fetch it. Stops on error until the user retries.
-  const needsAirQuality = Boolean(user) && (!airQuality || airQuality.city !== user?.profile.city) && !aqLoading && !aqError;
-  useEffect(() => {
-    if (!user || !needsAirQuality) return;
-    loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city);
-  }, [needsAirQuality, user?.profile.latitude, user?.profile.longitude, user?.profile.city, loadAirQuality]);
+  // The profile's location as plain values, so effects below depend on exactly what they use
+  const lat = user?.profile.latitude;
+  const lon = user?.profile.longitude;
+  const city = user?.profile.city;
+  const locationKey = user ? `${city}|${lat},${lon}` : '';
 
-  // Coordinates can change without the city name changing (e.g. picking a same-named city)
-  const coordsKey = user ? `${user.profile.latitude},${user.profile.longitude}` : '';
-
-  // An error belongs to the previous location; a new location deserves a fresh attempt
+  // Self-healing: whenever there is a profile but no air data for its city (first load, backup
+  // restore, another tab...), fetch it. Stops on error until the user retries.
+  const needsAirQuality = Boolean(user) && (!airQuality || airQuality.city !== city) && !aqLoading && !aqError;
   useEffect(() => {
+    if (!needsAirQuality || lat === undefined || lon === undefined || city === undefined) return;
+    loadAirQuality(lat, lon, city);
+  }, [needsAirQuality, lat, lon, city, loadAirQuality]);
+
+  // When the location changes (including same-named cities with different coordinates), drop the
+  // previous location's error and fetch fresh data. Concurrent identical requests are coalesced.
+  const lastLocation = useRef(locationKey);
+  useEffect(() => {
+    if (locationKey === lastLocation.current) return;
+    lastLocation.current = locationKey;
     setAqError(null);
-  }, [user?.profile.city, coordsKey]);
-  const lastCoords = useRef(coordsKey);
-  useEffect(() => {
-    if (!user || coordsKey === lastCoords.current) return;
-    lastCoords.current = coordsKey;
-    if (airQuality && airQuality.city === user.profile.city) {
-      loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city);
-    }
-  }, [coordsKey]);
+    if (lat !== undefined && lon !== undefined && city !== undefined) loadAirQuality(lat, lon, city);
+  }, [locationKey, lat, lon, city, loadAirQuality]);
 
   const refreshAirQuality = useCallback(() => {
-    if (user) loadAirQuality(user.profile.latitude, user.profile.longitude, user.profile.city, true);
-  }, [user, loadAirQuality]);
+    if (lat !== undefined && lon !== undefined && city !== undefined) loadAirQuality(lat, lon, city, true);
+  }, [lat, lon, city, loadAirQuality]);
 
+  // Re-rank when anything that affects the leaderboard changes
+  const rankKey = user ? `${user.id}|${user.points}|${user.privacy.leaderboardOptIn}|${user.privacy.anonymousMode}` : null;
   useEffect(() => {
-    if (!user) return;
+    if (!rankKey) return;
+    let active = true;
     api
       .getLeaderboard('global')
-      .then((res) => setCurrentRank(res.currentUserRank))
-      .catch(() => setCurrentRank(null));
-  }, [user?.id, user?.points, user?.privacy.leaderboardOptIn, user?.privacy.anonymousMode]);
+      .then((res) => {
+        if (active) setCurrentRank(res.currentUserRank);
+      })
+      .catch(() => {
+        if (active) setCurrentRank(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rankKey]);
 
   const navigate = useCallback((tab: TabKey) => {
     setActiveTab(tab);
@@ -321,7 +332,7 @@ function AppShell() {
   };
 
   if (booting) {
-    return <div className="min-h-screen bg-slate-50 dark:bg-slate-950" aria-busy="true" aria-label="Loading BreatheWise" />;
+    return <div className="min-h-screen bg-slate-50 dark:bg-slate-950" role="status" aria-busy="true" aria-label="Loading BreatheWise" />;
   }
 
   if (bootError) {
@@ -349,7 +360,7 @@ function AppShell() {
     <nav className="flex-1 overflow-y-auto px-3 py-4" aria-label="Main">
       {NAV_GROUPS.map((group) => (
         <div key={group.label} className="mb-5 last:mb-0">
-          <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-400 dark:text-slate-500">{group.label}</p>
+          <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500 dark:text-slate-400">{group.label}</p>
           <ul className="space-y-0.5">
             {group.items.map((item) => {
               const Icon = item.icon;
@@ -415,12 +426,9 @@ function AppShell() {
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Native fragment link: <main tabIndex={-1}> receives focus without any script */}
       <a
         href="#main-content"
-        onClick={(e) => {
-          e.preventDefault();
-          mainRef.current?.focus();
-        }}
         className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[80] focus:rounded-lg focus:bg-white focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow-lg dark:focus:bg-slate-900"
       >
         Skip to content

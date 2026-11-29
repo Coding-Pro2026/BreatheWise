@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, Loader2, MapPin, Search } from 'lucide-react';
 import { api } from '../../lib/api';
 import { WINTER_SMOG_PRESETS } from '../../lib/airQuality';
@@ -56,6 +57,15 @@ export function CityPicker({ currentCity, onSelect }: CityPickerProps) {
     };
   }, [trimmed, open, showingPresets]);
 
+  // Stable (only touches setters and refs), so effects can depend on it safely
+  const close = useCallback((restoreFocus = true) => {
+    setOpen(false);
+    setQuery('');
+    setError(null);
+    setActiveIndex(0);
+    if (restoreFocus) triggerRef.current?.focus();
+  }, []);
+
   // Focus the search field on open; close on outside click
   useEffect(() => {
     if (!open) return;
@@ -66,15 +76,7 @@ export function CityPicker({ currentCity, onSelect }: CityPickerProps) {
     };
     document.addEventListener('pointerdown', onPointer);
     return () => document.removeEventListener('pointerdown', onPointer);
-  }, [open]);
-
-  const close = (restoreFocus = true) => {
-    setOpen(false);
-    setQuery('');
-    setError(null);
-    setActiveIndex(0);
-    if (restoreFocus) triggerRef.current?.focus();
-  };
+  }, [open, close]);
 
   const choose = async (city: CitySearchResult) => {
     if (saving) return;
@@ -151,7 +153,7 @@ export function CityPicker({ currentCity, onSelect }: CityPickerProps) {
               }}
               onKeyDown={onKeyDown}
               placeholder="Search any city…"
-              className="h-12 w-full bg-transparent pl-11 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+              className="h-12 w-full bg-transparent pl-11 pr-4 text-sm text-slate-900 placeholder:text-slate-500 focus:outline-none dark:text-slate-100"
             />
           </div>
 
@@ -159,23 +161,26 @@ export function CityPicker({ currentCity, onSelect }: CityPickerProps) {
             {showingPresets ? 'Winter smog hotspots' : 'Results'}
           </p>
 
-          <ul id={listId} role="listbox" aria-label={showingPresets ? 'Winter smog hotspots' : 'City results'} className="max-h-72 overflow-y-auto px-2 pb-2">
-            {searching && (
-              <li className="flex items-center gap-2 px-2 py-3 text-[13px] text-slate-500" role="presentation">
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Searching…
-              </li>
-            )}
-            {!searching && !showingPresets && options.length === 0 && (
-              <li className="px-2 py-3 text-[13px] text-slate-500" role="presentation">
-                No cities match “{trimmed}”. Check the spelling or try a nearby larger city.
-              </li>
-            )}
+          {/* Status messages sit outside the listbox: a listbox may only contain options */}
+          {searching && (
+            <p className="flex items-center gap-2 px-4 py-3 text-[13px] text-slate-500 dark:text-slate-400" role="status">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> Searching…
+            </p>
+          )}
+          {!searching && !showingPresets && options.length === 0 && (
+            <p className="px-4 py-3 text-[13px] text-slate-500 dark:text-slate-400" role="status">
+              No cities match “{trimmed}”. Check the spelling or try a nearby larger city.
+            </p>
+          )}
+
+          <div id={listId} role="listbox" aria-label={showingPresets ? 'Winter smog hotspots' : 'City results'} className="max-h-72 overflow-y-auto px-2 pb-2">
             {!searching &&
               options.map((c, i) => {
                 const key = `${c.latitude},${c.longitude}`;
                 const active = i === activeIndex;
                 return (
-                  <li
+                  // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/useFocusableInteractive: combobox pattern — keyboard selection (arrows/Enter) is handled by the input, which keeps focus via aria-activedescendant
+                  <div
                     key={`${c.name}-${key}`}
                     id={optionId(i)}
                     role="option"
@@ -195,14 +200,14 @@ export function CityPicker({ currentCity, onSelect }: CityPickerProps) {
                       </span>
                     </span>
                     {saving === key ? (
-                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-400" aria-label="Switching" />
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-500 dark:text-slate-400" aria-label="Switching" />
                     ) : isCurrent(c) ? (
                       <Check className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-label="Current location" />
                     ) : null}
-                  </li>
+                  </div>
                 );
               })}
-          </ul>
+          </div>
 
           {error && (
             <p role="alert" className="border-t border-slate-100 px-4 py-3 text-[13px] text-red-700 dark:border-slate-800 dark:text-red-400">

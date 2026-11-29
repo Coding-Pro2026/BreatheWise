@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { cn } from '../../lib/cn';
 
 /** Surface primitive (shadcn-style API). Neutral border + soft elevation on a 4px grid. */

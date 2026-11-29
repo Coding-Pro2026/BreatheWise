@@ -71,6 +71,7 @@ export function AirNowCard({ airQuality, preferences, className }: AirNowCardPro
 
         {/* Category scale (equal-width segments so every band stays visible) */}
         <div>
+          {/* biome-ignore lint/a11y/useSemanticElements: ARIA 1.2 meter on a custom gauge (equal-width category bands) that a native <meter> cannot render */}
           <div
             role="meter"
             aria-label={`${reading.scaleLabel} on the ${reading.bands[0].label} to ${reading.bands[reading.bands.length - 1].label} scale`}

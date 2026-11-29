@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Info, TriangleAlert, X, XCircle } from 'lucide-react';
 import { cn } from '../../lib/cn';
 
@@ -58,7 +59,7 @@ function Toast({ item, onDismiss }: { item: ToastItem; onDismiss: (id: number) =
       <button
         type="button"
         onClick={() => onDismiss(item.id)}
-        className="-mr-1 rounded p-0.5 text-slate-400 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] dark:hover:text-slate-200"
+        className="-mr-1 rounded p-0.5 text-slate-500 hover:text-slate-700 dark:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] dark:hover:text-slate-200"
         aria-label="Dismiss notification"
       >
         <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -101,16 +102,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {children}
       <div className="pointer-events-none fixed inset-x-4 bottom-4 z-[70] flex flex-col items-end gap-2 sm:inset-x-auto sm:right-6 sm:w-96">
         {/* Errors interrupt screen readers; confirmations are announced politely */}
-        <ol role="alert" aria-live="assertive" className="flex w-full flex-col gap-2">
-          {errors.map((t) => (
-            <Toast key={t.id} item={t} onDismiss={dismiss} />
-          ))}
-        </ol>
-        <ol role="status" aria-live="polite" className="flex w-full flex-col gap-2">
-          {others.map((t) => (
-            <Toast key={t.id} item={t} onDismiss={dismiss} />
-          ))}
-        </ol>
+        <div role="alert" aria-live="assertive" className="w-full">
+          <ul className="flex w-full flex-col gap-2">
+            {errors.map((t) => (
+              <Toast key={t.id} item={t} onDismiss={dismiss} />
+            ))}
+          </ul>
+        </div>
+        <div role="status" aria-live="polite" className="w-full">
+          <ul className="flex w-full flex-col gap-2">
+            {others.map((t) => (
+              <Toast key={t.id} item={t} onDismiss={dismiss} />
+            ))}
+          </ul>
+        </div>
       </div>
     </ToastContext.Provider>
   );

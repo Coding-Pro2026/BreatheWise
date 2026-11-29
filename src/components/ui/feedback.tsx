@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { CheckCircle2, Info, TriangleAlert, XCircle } from 'lucide-react';
 import { cn } from '../../lib/cn';
 

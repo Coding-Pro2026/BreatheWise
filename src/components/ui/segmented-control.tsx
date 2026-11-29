@@ -1,4 +1,5 @@
-import React, { useRef } from 'react';
+import type React from 'react';
+import { useRef } from 'react';
 import { cn } from '../../lib/cn';
 
 export interface SegmentOption<T extends string> {
@@ -42,6 +43,7 @@ export function SegmentedControl<T extends string>({ label, value, options, onCh
       {options.map((opt, i) => {
         const selected = opt.value === value;
         return (
+          // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA APG radio group (roving tabindex + arrow keys) on a styled button; equivalent semantics to a native radio
           <button
             key={opt.value}
             ref={(el) => {

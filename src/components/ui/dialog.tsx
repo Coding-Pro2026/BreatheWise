@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
+import type React from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { Button } from './button';
@@ -86,6 +87,7 @@ export function Dialog({ open, onClose, title, description, children, footer, bu
         aria-hidden="true"
         onClick={() => !busy && onClose()}
       />
+      {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role is always "dialog" or "alertdialog", which both support aria-modal/aria-describedby; Biome can't infer a dynamic role. */}
       <div
         ref={panelRef}
         role={role}

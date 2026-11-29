@@ -2,6 +2,7 @@ import { ArrowRight } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Card } from '../ui/card';
 import type { UserAccount } from '../../types';
+import { describeCo2 } from '../../lib/impact';
 
 interface ImpactStripProps {
   user: UserAccount;
@@ -14,10 +15,10 @@ interface ImpactStripProps {
 export function ImpactStrip({ user, currentRank, onOpenChallenges, onOpenShare }: ImpactStripProps) {
   const isNew = user.completedChallengesCount === 0;
   const stats = [
-    { label: 'Clean-air points', value: user.points.toLocaleString() },
-    { label: 'Day streak', value: String(user.streakDays) },
-    { label: 'CO₂e avoided', value: `${user.co2SavedKg.toFixed(1)} kg` },
-    { label: 'Community rank', value: user.privacy.leaderboardOptIn && currentRank ? `#${currentRank}` : 'Hidden' },
+    { label: 'Clean-air points', value: user.points.toLocaleString(), note: '' },
+    { label: 'Day streak', value: String(user.streakDays), note: '' },
+    { label: 'CO₂e avoided', value: `${user.co2SavedKg.toFixed(1)} kg`, note: describeCo2(user.co2SavedKg) },
+    { label: 'Community rank', note: '', value: user.privacy.leaderboardOptIn && currentRank ? `#${currentRank}` : 'Hidden' },
   ];
 
   return (
@@ -37,6 +38,7 @@ export function ImpactStrip({ user, currentRank, onOpenChallenges, onOpenShare }
             <div key={s.label}>
               <dt className="text-xs text-slate-500 dark:text-slate-400">{s.label}</dt>
               <dd className="mt-0.5 font-display text-xl font-semibold tracking-[-0.02em] text-slate-900 tabular-nums dark:text-white">{s.value}</dd>
+              {s.note && <dd className="mt-0.5 text-[11px] leading-4 text-slate-500 dark:text-slate-400">{s.note}</dd>}
             </div>
           ))}
         </dl>

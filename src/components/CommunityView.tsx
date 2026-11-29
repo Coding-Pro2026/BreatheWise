@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Loader2, Plus, RotateCcw, Trash2, Trophy, Users } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { errorMessage } from '../lib/errors';
@@ -216,10 +217,12 @@ export function CommunityView({ user, onUserUpdated, onRankChanged, refreshSigna
     [onRankChanged]
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshSignal is a deliberate trigger — reload when the planner adds a challenge
   useEffect(() => {
     loadChallenges();
   }, [loadChallenges, refreshSignal]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: user fields are deliberate triggers — the board changes when points, privacy or city change
   useEffect(() => {
     loadBoard(scope);
   }, [loadBoard, scope, user.points, user.privacy.leaderboardOptIn, user.privacy.anonymousMode, user.profile.city]);
@@ -321,13 +324,14 @@ export function CommunityView({ user, onUserUpdated, onRankChanged, refreshSigna
 
       {tab === 'challenges' ? (
         <section aria-label="Challenges" className="space-y-4">
-          <div className="flex flex-wrap gap-2" role="group" aria-label="Filter by category">
+          <fieldset className="flex min-w-0 flex-wrap gap-2 border-0 p-0">
+            <legend className="sr-only">Filter by category</legend>
             {CATEGORIES.map((c) => (
               <ToggleChip key={c} pressed={category === c} onToggle={() => setCategory(c)}>
                 {c}
               </ToggleChip>
             ))}
-          </div>
+          </fieldset>
 
           {challengeStatus === 'error' && (
             <Alert tone="danger" title="Couldn’t load challenges" action={<Button size="sm" onClick={loadChallenges}><RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />Retry</Button>}>
@@ -368,7 +372,7 @@ export function CommunityView({ user, onUserUpdated, onRankChanged, refreshSigna
                     <p className="mt-1 text-[13px] leading-5 text-slate-600 dark:text-slate-400">{c.description}</p>
                     <p className="mt-3 border-t border-slate-100 pt-3 text-xs leading-5 text-slate-500 dark:border-slate-800 dark:text-slate-400">{c.pm25ImpactNote}</p>
                     <div className="mt-auto flex items-center justify-between gap-3 pt-4">
-                      <span className="text-xs text-slate-500 tabular-nums">
+                      <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                         {c.co2SavedKg} kg CO₂e · logged {c.totalCompletions}×
                       </span>
                       <div className="flex items-center gap-1">
@@ -383,7 +387,7 @@ export function CommunityView({ user, onUserUpdated, onRankChanged, refreshSigna
                             Done today
                           </Badge>
                         ) : (
-                          <Button size="sm" variant="primary" onClick={() => logChallenge(c)} disabled={busyId === c.id} aria-label={`Log ${c.title}`}>
+                          <Button size="sm" variant="primary" onClick={() => logChallenge(c)} disabled={busyId === c.id} aria-label={`Log today: ${c.title}`}>
                             {busyId === c.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
                             Log today
                           </Button>
