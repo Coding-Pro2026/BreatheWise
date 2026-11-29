@@ -11,6 +11,7 @@ import type {
   HourlyAirPoint,
 } from '../types';
 import { getSettings } from './storage.ts';
+import { timeoutSignal } from './net.ts';
 
 type OpenMeteoService = 'air-quality' | 'forecast' | 'geocoding';
 
@@ -38,7 +39,7 @@ export async function testOpenMeteoConnection(apiKey: string): Promise<{ ok: boo
     url.searchParams.set('latitude', '51.5');
     url.searchParams.set('longitude', '-0.12');
     url.searchParams.set('current', 'pm2_5');
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(url.toString(), { signal: timeoutSignal(8000) });
     if (res.ok) {
       return { ok: true, message: apiKey.trim() ? 'Open-Meteo accepted your API key.' : 'Live data reachable (free tier, no key needed).' };
     }
@@ -148,7 +149,7 @@ export async function searchCities(query: string): Promise<CitySearchResult[]> {
   url.searchParams.set('format', 'json');
 
   const response = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(7000),
+    signal: timeoutSignal(7000),
     headers: { Accept: 'application/json' },
   });
 
@@ -209,7 +210,8 @@ export async function fetchAirQuality(
   latitude: number,
   longitude: number,
   city: string,
-  country = ''
+  country = '',
+  options: { force?: boolean } = {}
 ): Promise<AirQualityData> {
   if (!isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
     throw new Error('Invalid coordinates for air quality lookup.');
@@ -223,8 +225,9 @@ export async function fetchAirQuality(
     country: country || data.country,
   });
 
+  // An explicit user refresh (force) bypasses the cache; normal navigation reuses it
   const cached = AQ_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (!options.force && cached && cached.expiresAt > Date.now()) {
     return relabel(cached.data);
   }
 
@@ -273,8 +276,8 @@ async function loadAirQuality(
 
   // Weather is supplementary: a weather outage must not take down the air quality feed
   const [aqRes, weatherSettled] = await Promise.all([
-    fetch(aqUrl.toString(), { signal: AbortSignal.timeout(9000) }),
-    fetch(weatherUrl.toString(), { signal: AbortSignal.timeout(9000) }).then(
+    fetch(aqUrl.toString(), { signal: timeoutSignal(9000) }),
+    fetch(weatherUrl.toString(), { signal: timeoutSignal(9000) }).then(
       (r) => ({ ok: true as const, res: r }),
       () => ({ ok: false as const, res: null })
     ),

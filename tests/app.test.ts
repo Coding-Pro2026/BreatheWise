@@ -382,3 +382,57 @@ describe('offline advisor', () => {
     assert.deepEqual(extractHealthMemoriesHeuristic('Is it safe to run today?'), []);
   });
 });
+
+describe('browser compatibility', () => {
+  test('no regex lookbehind in app code (breaks whole modules on Safari < 16.4)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(p);
+        else if (/\.(ts|tsx)$/.test(entry.name)) files.push(p);
+      }
+    };
+    walk(path.resolve(import.meta.dirname, '..', 'src'));
+    const offenders = files.filter((f) => /\(\?<[=!]/.test(fs.readFileSync(f, 'utf8')));
+    assert.deepEqual(offenders, []);
+  });
+
+  test('timeoutSignal works when AbortSignal.timeout is missing (older Safari)', async () => {
+    const { timeoutSignal } = await import('../src/lib/net.ts');
+    const original = (AbortSignal as unknown as { timeout?: unknown }).timeout;
+    (AbortSignal as unknown as { timeout?: unknown }).timeout = undefined;
+    try {
+      const signal = timeoutSignal(10);
+      assert.equal(signal.aborted, false);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(signal.aborted, true);
+    } finally {
+      (AbortSignal as unknown as { timeout?: unknown }).timeout = original;
+    }
+  });
+});
+
+describe('stored data parse cache', () => {
+  test('sees writes from other tabs and is not corrupted by caller mutation', async () => {
+    await samplePlusKey();
+    const first = await api.getProfile();
+    assert.ok(first);
+    first.displayName = 'Mutated by caller';
+    assert.notEqual((await api.getProfile())?.displayName, 'Mutated by caller');
+
+    // Simulate another tab rewriting storage
+    const raw = JSON.parse(storage.getItem(DATA_KEY) as string);
+    raw.user.displayName = 'Renamed elsewhere';
+    storage.setItem(DATA_KEY, JSON.stringify(raw));
+    assert.equal((await api.getProfile())?.displayName, 'Renamed elsewhere');
+  });
+
+  test('corrupt JSON is preserved for recovery instead of silently discarded', async () => {
+    storage.setItem(DATA_KEY, '{"version":1,"user":');
+    assert.equal(await api.getProfile(), null);
+    assert.ok(storage.getItem('breathewise:data:recovery'));
+  });
+});

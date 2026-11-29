@@ -1,7 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Activity, Bluetooth, FileUp, Plus, Trash2, Upload } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Bluetooth, BluetoothOff, FileUp, Loader2, Plus, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { api, formatDistance } from '../lib/api';
+import { parseGpx } from '../lib/gpx';
 import { clampTitle, MAX_DISTANCE_KM, MAX_DURATION_MIN, parseWorkoutCsv } from '../lib/workoutCsv';
+import { errorMessage } from '../lib/errors';
+import { cn } from '../lib/cn';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { useConfirm } from './ui/dialog';
+import { Field, Input, Select } from './ui/field';
+import { Alert, Badge, EmptyState, PageHeader, type Tone } from './ui/feedback';
+import { SegmentedControl } from './ui/segmented-control';
+import { Skeleton } from './ui/skeleton';
+import { useToast } from './ui/toast';
 import type { AirQualityData, FitnessActivity, UserAccount } from '../types';
 
 interface FitnessViewProps {
@@ -9,614 +21,428 @@ interface FitnessViewProps {
   airQuality: AirQualityData | null;
 }
 
-function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371;
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
+const LOAD_TONE: Record<FitnessActivity['respiratoryLoadIndex'], Tone> = {
+  Low: 'success',
+  Moderate: 'warning',
+  Elevated: 'warning',
+  High: 'danger',
+};
 
-function parseGpxText(xmlText: string): {
+const ACTIVITY_TYPES = ['Running', 'Cycling', 'Brisk Walk', 'Indoor Cardio', 'Strength', 'Yoga / Mobility'];
+const PROVIDER_LABEL: Record<FitnessActivity['provider'], string> = {
+  manual: 'Manual',
+  ble_sensor: 'Heart-rate strap',
+  gpx_import: 'GPX',
+  csv_import: 'CSV',
+  sample: 'Sample',
+};
+
+interface LogForm {
   title: string;
-  durationMin: number;
-  distanceKm: number;
-  avgHeartRate: number | null;
-  recordedAt?: string;
-} {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xmlText, 'application/xml');
-  if (doc.querySelector('parsererror')) {
-    throw new Error('Invalid GPX file format.');
-  }
-
-  const nameNode = doc.querySelector('trk > name') || doc.querySelector('metadata > name');
-  const title = clampTitle(nameNode?.textContent || '', 'Imported GPX Workout');
-
-  const points = Array.from(doc.querySelectorAll('trkpt'));
-  if (points.length === 0) {
-    throw new Error('This GPX file has no track points to import.');
-  }
-
-  // Garmin/Strava TrackPointExtension heart-rate samples (<gpxtpx:hr>), namespace-agnostic
-  const hrSamples = Array.from(doc.getElementsByTagNameNS('*', 'hr'))
-    .map((n) => Number(n.textContent))
-    .filter((v) => Number.isFinite(v) && v >= 30 && v <= 240);
-  const avgHeartRate =
-    hrSamples.length > 0 ? Math.round(hrSamples.reduce((s, v) => s + v, 0) / hrSamples.length) : null;
-  let distanceKm = 0;
-  let firstTime: number | null = null;
-  let lastTime: number | null = null;
-
-  for (let i = 0; i < points.length; i++) {
-    const lat = Number(points[i].getAttribute('lat'));
-    const lon = Number(points[i].getAttribute('lon'));
-    const timeText = points[i].querySelector('time')?.textContent?.trim();
-    if (timeText) {
-      const ts = Date.parse(timeText);
-      if (Number.isFinite(ts)) {
-        if (firstTime === null) firstTime = ts;
-        lastTime = ts;
-      }
-    }
-    if (i > 0) {
-      const prevLat = Number(points[i - 1].getAttribute('lat'));
-      const prevLon = Number(points[i - 1].getAttribute('lon'));
-      if (Number.isFinite(lat) && Number.isFinite(lon) && Number.isFinite(prevLat) && Number.isFinite(prevLon)) {
-        distanceKm += haversineKm(prevLat, prevLon, lat, lon);
-      }
-    }
-  }
-
-  const durationMin =
-    firstTime !== null && lastTime !== null && lastTime > firstTime
-      ? Math.max(1, Math.round((lastTime - firstTime) / 60_000))
-      : Math.max(15, Math.round(distanceKm * 7));
-
-  return {
-    title,
-    durationMin: Math.min(MAX_DURATION_MIN, durationMin),
-    distanceKm: Number(Math.min(MAX_DISTANCE_KM, distanceKm).toFixed(2)),
-    avgHeartRate: avgHeartRate !== null && avgHeartRate >= 40 && avgHeartRate <= 230 ? avgHeartRate : null,
-    recordedAt: firstTime !== null ? new Date(firstTime).toISOString() : undefined,
-  };
+  activityType: string;
+  duration: string;
+  distance: string;
+  heartRate: string;
+  outdoor: 'outdoor' | 'indoor';
 }
 
-function getLoadBadgeStyle(load: FitnessActivity['respiratoryLoadIndex']): string {
-  switch (load) {
-    case 'Low':
-      return 'text-emerald-700 dark:text-emerald-400';
-    case 'Moderate':
-      return 'text-amber-700 dark:text-amber-400';
-    case 'Elevated':
-      return 'text-orange-700 dark:text-orange-400';
-    case 'High':
-      return 'text-rose-700 dark:text-rose-400';
+type BluetoothCharacteristic = {
+  startNotifications: () => Promise<void>;
+  addEventListener: (event: string, cb: (e: Event) => void) => void;
+};
+type BluetoothDeviceLike = {
+  name?: string;
+  addEventListener?: (event: string, cb: () => void) => void;
+  gatt?: {
+    connected?: boolean;
+    disconnect?: () => void;
+    connect: () => Promise<{
+      getPrimaryService: (s: string) => Promise<{ getCharacteristic: (c: string) => Promise<BluetoothCharacteristic> }>;
+    }>;
+  };
+};
+
+function validateLog(f: LogForm): Partial<Record<keyof LogForm, string>> {
+  const e: Partial<Record<keyof LogForm, string>> = {};
+  const d = Number(f.duration);
+  if (!Number.isInteger(d) || d < 1 || d > MAX_DURATION_MIN) e.duration = `1–${MAX_DURATION_MIN} minutes.`;
+  if (f.distance.trim()) {
+    const km = Number(f.distance);
+    if (!Number.isFinite(km) || km < 0 || km > MAX_DISTANCE_KM) e.distance = `0–${MAX_DISTANCE_KM} km.`;
   }
+  if (f.heartRate.trim()) {
+    const hr = Number(f.heartRate);
+    if (!Number.isInteger(hr) || hr < 40 || hr > 230) e.heartRate = '40–230 BPM, or leave empty.';
+  }
+  return e;
 }
 
 export function FitnessView({ user, airQuality }: FitnessViewProps) {
+  const toast = useToast();
+  const confirm = useConfirm();
   const [activities, setActivities] = useState<FitnessActivity[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  // Manual workout log
-  const [title, setTitle] = useState('');
-  const [activityType, setActivityType] = useState('Running');
-  const [durationMin, setDurationMin] = useState(35);
-  const [distanceKm, setDistanceKm] = useState(5.0);
-  const [avgHr, setAvgHr] = useState<string>('142');
-  const [outdoor, setOutdoor] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
-
-  // Web Bluetooth HR sensor state
-  const [bleBpm, setBleBpm] = useState<number | null>(null);
-  const [bleDeviceName, setBleDeviceName] = useState<string | null>(null);
-  const [bleConnecting, setBleConnecting] = useState(false);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [form, setForm] = useState<LogForm>({ title: '', activityType: 'Running', duration: '30', distance: '', heartRate: '', outdoor: 'outdoor' });
+  const [errors, setErrors] = useState<Partial<Record<keyof LogForm, string>>>({});
+  const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const bleDisconnectRef = useRef<(() => void) | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [ble, setBle] = useState<{ status: 'idle' | 'connecting' | 'connected'; name?: string; bpm?: number }>({ status: 'idle' });
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const bleDeviceRef = useRef<BluetoothDeviceLike | null>(null);
+  const bleSupported = typeof navigator !== 'undefined' && 'bluetooth' in navigator;
 
-  // Release the Bluetooth GATT connection when leaving the view
-  useEffect(() => () => bleDisconnectRef.current?.(), []);
-
-  const loadStatus = async () => {
-    setLoading(true);
+  const load = useCallback(async () => {
+    setStatus('loading');
+    setLoadError(null);
     try {
-      const statusRes = await api.getFitnessStatus();
-      setActivities(statusRes.activities);
+      const res = await api.getFitnessStatus();
+      setActivities(res.activities);
+      setStatus('ready');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load your workouts.');
-    } finally {
-      setLoading(false);
+      setLoadError(errorMessage(err, 'Could not load your workouts.'));
+      setStatus('error');
     }
-  };
-
-  useEffect(() => {
-    loadStatus();
   }, []);
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setError(null);
-    setNotice(null);
+  useEffect(() => {
+    load();
+  }, [load]);
 
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Workout file must be smaller than 2 MB.');
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
+  // Release the Bluetooth connection when leaving the screen
+  useEffect(
+    () => () => {
+      const dev = bleDeviceRef.current;
+      if (dev?.gatt?.connected) dev.gatt.disconnect?.();
+    },
+    []
+  );
 
-    setImporting(true);
-    try {
-      const text = await file.text();
-      const lowerName = file.name.toLowerCase();
-      if (lowerName.endsWith('.gpx')) {
-        const parsed = parseGpxText(text);
-        const res = await api.importFitnessActivity({
-          provider: 'gpx_import',
-          title: parsed.title,
-          activityType: 'Outdoor GPS Session',
-          durationMin: parsed.durationMin,
-          distanceKm: parsed.distanceKm,
-          avgHeartRate: parsed.avgHeartRate,
-          outdoor: true,
-          recordedAt: parsed.recordedAt,
-        });
-        setActivities(res.activities);
-        setNotice(
-          `Imported GPX workout "${parsed.title}" (${formatDistance(parsed.distanceKm, user.preferences.distanceUnit)}) and scored smog exposure.`
-        );
-      } else if (lowerName.endsWith('.csv')) {
-        const workouts = parseWorkoutCsv(text, file.name);
-        let imported = 0;
-        let lastError: string | null = null;
-        for (const w of workouts) {
-          try {
-            const res = await api.importFitnessActivity({ provider: 'csv_import', ...w });
-            setActivities(res.activities);
-            imported += 1;
-          } catch (err) {
-            lastError = err instanceof Error ? err.message : 'Import failed.';
-          }
-        }
-        if (imported === 0) {
-          throw new Error(lastError || 'None of the CSV rows could be imported.');
-        }
-        const skipped = workouts.length - imported;
-        setNotice(
-          `Imported ${imported} workout${imported === 1 ? '' : 's'} from CSV into your private fitness ledger${
-            skipped > 0 ? ` (${skipped} skipped${lastError ? `: ${lastError}` : ''})` : ''
-          }.`
-        );
-      } else {
-        throw new Error('Please choose a .gpx or .csv workout export file.');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to parse workout file.');
-    } finally {
-      setImporting(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+  const set = <K extends keyof LogForm>(key: K, value: LogForm[K]) => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+    setErrors((prev) => ({ ...prev, [key]: undefined }));
   };
 
-  const handleBluetoothPair = async () => {
-    setError(null);
-    setNotice(null);
-    const nav = navigator as Navigator & {
-      bluetooth?: {
-        requestDevice: (opts: { filters: Array<{ services: string[] }> }) => Promise<{
-          name?: string;
-          addEventListener?: (event: string, cb: () => void) => void;
-          gatt?: {
-            connected?: boolean;
-            disconnect?: () => void;
-            connect: () => Promise<{
-              getPrimaryService: (service: string) => Promise<{
-                getCharacteristic: (char: string) => Promise<{
-                  startNotifications: () => Promise<void>;
-                  addEventListener: (
-                    event: string,
-                    cb: (e: { target: { value: DataView } }) => void
-                  ) => void;
-                }>;
-              }>;
-            }>;
-          };
-        }>;
-      };
-    };
-
-    if (!nav.bluetooth) {
-      setError(
-        'Direct Web Bluetooth pairing requires a Chromium desktop/Android browser with Bluetooth enabled. You can still import GPX/CSV exports or log a workout manually.'
-      );
-      return;
-    }
-
-    setBleConnecting(true);
-    try {
-      const device = await nav.bluetooth.requestDevice({
-        filters: [{ services: ['heart_rate'] }],
-      });
-      bleDisconnectRef.current?.();
-      setBleDeviceName(device.name || 'Bluetooth Heart-Rate Strap');
-      device.addEventListener?.('gattserverdisconnected', () => {
-        setBleBpm(null);
-        setNotice('Heart-rate sensor disconnected.');
-      });
-      bleDisconnectRef.current = () => {
-        if (device.gatt?.connected) device.gatt.disconnect?.();
-      };
-      const server = await device.gatt?.connect();
-      if (!server) throw new Error('Could not open GATT connection.');
-      const service = await server.getPrimaryService('heart_rate');
-      const characteristic = await service.getCharacteristic('heart_rate_measurement');
-      await characteristic.startNotifications();
-      characteristic.addEventListener('characteristicvaluechanged', (ev) => {
-        const value = ev.target.value;
-        if (!value || value.byteLength < 2) return;
-        const flags = value.getUint8(0);
-        // Heart Rate Measurement: bit 0 of flags selects UINT8 vs UINT16 BPM format
-        const bpm = (flags & 0x01) === 0 ? value.getUint8(1) : value.byteLength >= 3 ? value.getUint16(1, true) : NaN;
-        if (!Number.isFinite(bpm) || bpm <= 0) return;
-        setBleBpm(bpm);
-        setAvgHr(String(bpm));
-      });
-      setNotice(`Paired with ${device.name || 'Heart-Rate Monitor'}. Live BPM will auto-fill your session log.`);
-    } catch (err) {
-      // The user dismissing the device chooser is not an error worth shouting about
-      const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
-      if (name === 'NotFoundError') {
-        setNotice('Bluetooth pairing cancelled.');
-      } else {
-        setError(err instanceof Error ? err.message : 'Bluetooth pairing failed.');
-      }
-    } finally {
-      setBleConnecting(false);
-    }
-  };
-
-  const handleManualLog = async (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    setNotice(null);
+    const found = validateLog(form);
+    setErrors(found);
+    if (Object.keys(found).length > 0) return;
+    setSaving(true);
     try {
-      const hrNum = avgHr.trim() ? Math.round(Number(avgHr)) : null;
-      if (hrNum !== null && (!Number.isFinite(hrNum) || hrNum < 40 || hrNum > 230)) {
-        throw new Error('Average heart rate must be between 40 and 230 BPM (or left empty).');
-      }
-      const duration = Math.round(Number(durationMin));
-      if (!Number.isFinite(duration) || duration < 1 || duration > MAX_DURATION_MIN) {
-        throw new Error(`Duration must be between 1 and ${MAX_DURATION_MIN} minutes.`);
-      }
-      const distance = Number(distanceKm);
-      if (!Number.isFinite(distance) || distance < 0 || distance > MAX_DISTANCE_KM) {
-        throw new Error(`Distance must be between 0 and ${MAX_DISTANCE_KM} km.`);
-      }
+      const outdoor = form.outdoor === 'outdoor';
       const res = await api.importFitnessActivity({
-        provider: bleBpm !== null ? 'ble_sensor' : 'manual',
-        title: clampTitle(title, `${outdoor ? 'Outdoor' : 'Indoor'} ${activityType}`),
-        activityType,
-        durationMin: duration,
-        distanceKm: Number(distance.toFixed(2)),
-        avgHeartRate: hrNum,
+        provider: ble.status === 'connected' && form.heartRate.trim() ? 'ble_sensor' : 'manual',
+        title: clampTitle(form.title, `${outdoor ? 'Outdoor' : 'Indoor'} ${form.activityType}`),
+        activityType: form.activityType,
+        durationMin: Number(form.duration),
+        distanceKm: form.distance.trim() ? Number(Number(form.distance).toFixed(2)) : 0,
+        avgHeartRate: form.heartRate.trim() ? Number(form.heartRate) : null,
         outdoor,
       });
       setActivities(res.activities);
-      setTitle('');
-      setNotice('Workout saved privately with real-time PM2.5 respiratory load analysis.');
+      setForm((prev) => ({ ...prev, title: '', distance: '' }));
+      toast.success('Workout saved and scored against live PM2.5.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save workout.');
+      toast.error(errorMessage(err, 'Could not save the workout.'));
     } finally {
-      setSubmitting(false);
+      setSaving(false);
     }
   };
 
-  const handleDeleteActivity = async (id: string) => {
-    if (!window.confirm('Delete this workout from your private ledger?')) return;
+  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      toast.error('Workout files must be smaller than 2 MB.');
+      return;
+    }
+    setImporting(true);
     try {
-      await api.deleteFitnessActivity(id);
-      setActivities((prev) => prev.filter((a) => a.id !== id));
+      const text = await file.text();
+      const name = file.name.toLowerCase();
+      if (name.endsWith('.gpx')) {
+        const w = parseGpx(text);
+        const res = await api.importFitnessActivity({ provider: 'gpx_import', activityType: 'Outdoor GPS Session', outdoor: true, ...w });
+        setActivities(res.activities);
+        toast.success(`Imported “${w.title}” (${formatDistance(w.distanceKm, user.preferences.distanceUnit)}).`);
+      } else if (name.endsWith('.csv')) {
+        const rows = parseWorkoutCsv(text, file.name);
+        let ok = 0;
+        let lastError = '';
+        for (const w of rows) {
+          try {
+            const res = await api.importFitnessActivity({ provider: 'csv_import', ...w });
+            setActivities(res.activities);
+            ok += 1;
+          } catch (err) {
+            lastError = errorMessage(err, 'Invalid row.');
+          }
+        }
+        if (ok === 0) throw new Error(lastError || 'None of the rows could be imported.');
+        const skipped = rows.length - ok;
+        if (skipped > 0) toast.warning(`Imported ${ok} workout${ok === 1 ? '' : 's'}; skipped ${skipped} (${lastError}).`);
+        else toast.success(`Imported ${ok} workout${ok === 1 ? '' : 's'} from CSV.`);
+      } else {
+        throw new Error('Choose a .gpx or .csv workout file.');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete record.');
+      toast.error(errorMessage(err, 'Could not read this workout file.'));
+    } finally {
+      setImporting(false);
     }
   };
+
+  const pairStrap = async () => {
+    const nav = navigator as Navigator & {
+      bluetooth?: { requestDevice: (o: { filters: Array<{ services: string[] }> }) => Promise<BluetoothDeviceLike> };
+    };
+    if (!nav.bluetooth) {
+      toast.info('Bluetooth pairing needs Chrome or Edge on desktop or Android. You can still import files or log manually.');
+      return;
+    }
+    setBle({ status: 'connecting' });
+    try {
+      const device = await nav.bluetooth.requestDevice({ filters: [{ services: ['heart_rate'] }] });
+      bleDeviceRef.current = device;
+      device.addEventListener?.('gattserverdisconnected', () => {
+        setBle({ status: 'idle' });
+        toast.info('Heart-rate strap disconnected.');
+      });
+      const server = await device.gatt?.connect();
+      if (!server) throw new Error('Could not connect to the device.');
+      const service = await server.getPrimaryService('heart_rate');
+      const characteristic = await service.getCharacteristic('heart_rate_measurement');
+      await characteristic.startNotifications();
+      characteristic.addEventListener('characteristicvaluechanged', (ev: Event) => {
+        const value = (ev.target as unknown as { value?: DataView }).value;
+        if (!value || value.byteLength < 2) return;
+        const flags = value.getUint8(0);
+        // Heart Rate Measurement: bit 0 selects UINT8 vs UINT16 BPM
+        const bpm = (flags & 0x01) === 0 ? value.getUint8(1) : value.byteLength >= 3 ? value.getUint16(1, true) : NaN;
+        if (!Number.isFinite(bpm) || bpm <= 0) return;
+        setBle((prev) => ({ ...prev, status: 'connected', bpm }));
+        setForm((prev) => ({ ...prev, heartRate: String(bpm) }));
+      });
+      setBle({ status: 'connected', name: device.name || 'Heart-rate strap' });
+      toast.success(`Connected to ${device.name || 'heart-rate strap'}. Live BPM fills the form.`);
+    } catch (err) {
+      setBle({ status: 'idle' });
+      const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+      if (name !== 'NotFoundError') toast.error(errorMessage(err, 'Bluetooth pairing failed.')); // NotFoundError = user cancelled
+    }
+  };
+
+  const disconnectStrap = () => {
+    const dev = bleDeviceRef.current;
+    if (dev?.gatt?.connected) dev.gatt.disconnect?.();
+    bleDeviceRef.current = null;
+    setBle({ status: 'idle' });
+  };
+
+  const remove = async (a: FitnessActivity) => {
+    const ok = await confirm({ title: 'Delete this workout?', description: `“${a.title}” will be removed from your log.`, confirmLabel: 'Delete', destructive: true });
+    if (!ok) return;
+    setDeletingId(a.id);
+    try {
+      await api.deleteFitnessActivity(a.id);
+      setActivities((prev) => prev.filter((x) => x.id !== a.id));
+      toast.success('Workout deleted.');
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not delete the workout.'));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const week = useMemo(() => {
+    const since = Date.now() - 7 * 86_400_000;
+    const recent = activities.filter((a) => Date.parse(a.recordedAt) >= since);
+    return {
+      sessions: recent.length,
+      minutes: recent.reduce((s, a) => s + a.durationMin, 0),
+      heavy: recent.filter((a) => a.respiratoryLoadIndex === 'Elevated' || a.respiratoryLoadIndex === 'High').length,
+    };
+  }, [activities]);
 
   return (
     <div className="space-y-6">
-      {/* Header Summary */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-            Workout Log &amp; Wearable Exertion Guard
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl leading-relaxed">
-            Import GPX/CSV exports from any fitness app, pair a Bluetooth heart-rate strap, or log a
-            session manually. BreatheWise pairs exertion with live {user.profile.city} PM2.5
-            {airQuality ? ` (${airQuality.current.pm25} µg/m³)` : ''} to score respiratory load.
-          </p>
-        </div>
+      <PageHeader
+        eyebrow="Community"
+        title="Workouts"
+        description={`Each session is scored for how much pollution you breathed in, using live ${user.profile.city} PM2.5${
+          airQuality ? ` (${airQuality.current.pm25} µg/m³ now)` : ''
+        }.`}
+        actions={
+          <>
+            <input ref={fileRef} type="file" accept=".gpx,.csv,application/gpx+xml,text/csv" className="hidden" onChange={onFile} aria-label="Import a GPX or CSV workout file" />
+            <Button onClick={() => fileRef.current?.click()} disabled={importing}>
+              {importing ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Upload className="h-4 w-4" aria-hidden="true" />}
+              {importing ? 'Importing…' : 'Import file'}
+            </Button>
+            {ble.status === 'connected' ? (
+              <Button onClick={disconnectStrap}>
+                <BluetoothOff className="h-4 w-4" aria-hidden="true" />
+                Disconnect strap
+              </Button>
+            ) : (
+              <Button onClick={pairStrap} disabled={ble.status === 'connecting'} title={bleSupported ? undefined : 'Requires Chrome or Edge'}>
+                {ble.status === 'connecting' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Bluetooth className="h-4 w-4" aria-hidden="true" />}
+                Pair heart-rate strap
+              </Button>
+            )}
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".gpx,.csv"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={importing}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 transition-colors whitespace-nowrap"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{importing ? 'Importing...' : 'Import GPX / CSV'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleBluetoothPair}
-            disabled={bleConnecting}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors whitespace-nowrap"
-          >
-            <Bluetooth className="w-3.5 h-3.5" />
-            <span>
-              {bleConnecting
-                ? 'Scanning...'
-                : bleBpm
-                ? `${bleDeviceName}: ${bleBpm} BPM`
-                : 'Pair Heart-Rate Wearable'}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {notice && (
-        <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300">
-          {notice}
-        </div>
+      {ble.status === 'connected' && (
+        <Alert tone="success" title={`${ble.name ?? 'Heart-rate strap'} connected`}>
+          <span aria-live="polite">{ble.bpm ? `${ble.bpm} BPM, filling the heart-rate field.` : 'Waiting for the first reading…'}</span>
+        </Alert>
       )}
 
-      {error && (
-        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-          {error}
-        </div>
-      )}
-
-      {/* How to bring in workouts from other apps */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-        <div className="flex items-start gap-3">
-          <FileUp className="w-5 h-5 text-[var(--accent-primary)] shrink-0 mt-0.5" />
-          <div className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed space-y-1.5">
-            <p className="text-sm font-semibold text-slate-900 dark:text-white">Bring in workouts from any app, no account linking needed</p>
-            <p>
-              <strong className="text-slate-800 dark:text-slate-200">Strava:</strong> open an activity, then use the ⋯ menu and choose “Export GPX”, or
-              download your full archive (Settings → My Account → Download or Delete Your Account) and import its
-              <code className="font-mono"> activities.csv</code>.
-            </p>
-            <p>
-              <strong className="text-slate-800 dark:text-slate-200">Garmin, Polar, Fitbit, Apple Health, Samsung Health:</strong> export an activity as GPX
-              or a CSV activity list (title, duration, distance, average heart rate, date columns are detected automatically,
-              up to 25 rows per file).
-            </p>
-            <p>Each workout is scored against live PM2.5 for your city and stored only in this browser.</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Manual / Live BLE Workout Logger */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-        <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-4">
-          Log Workout & Calculate Air-Adjusted Respiratory Load
-        </h3>
-        <form onSubmit={handleManualLog} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
-          <div className="lg:col-span-2">
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Session Title
-            </label>
-            <input
-              type="text"
-              maxLength={100}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Morning Park Tempo Run"
-              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Type
-            </label>
-            <select
-              value={activityType}
-              onChange={(e) => setActivityType(e.target.value)}
-              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-            >
-              <option value="Running">Running</option>
-              <option value="Cycling">Cycling</option>
-              <option value="Brisk Walk">Brisk Walk</option>
-              <option value="Indoor Cardio">Indoor Cardio</option>
-              <option value="Yoga / Mobility">Yoga / Mobility</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Minutes
-            </label>
-            <input
-              type="number"
-              min={1}
-              max={600}
-              required
-              value={durationMin}
-              onChange={(e) => setDurationMin(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Distance (km)
-            </label>
-            <input
-              type="number"
-              min={0}
-              max={250}
-              step={0.1}
-              value={distanceKm}
-              onChange={(e) => setDistanceKm(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Avg HR (BPM)
-            </label>
-            <input
-              type="number"
-              min={40}
-              max={230}
-              value={avgHr}
-              onChange={(e) => setAvgHr(e.target.value)}
-              placeholder="Optional"
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-            />
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-6 flex flex-wrap items-center justify-between gap-3 pt-2">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setOutdoor(true)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  outdoor
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Outdoor Exposure
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutdoor(false)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  !outdoor
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Indoor Filtered
-              </button>
+      <Card>
+        <dl className="grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800">
+          {[
+            { label: 'Sessions (7 days)', value: week.sessions },
+            { label: 'Active minutes', value: week.minutes },
+            { label: 'High-exposure', value: week.heavy },
+          ].map((s) => (
+            <div key={s.label} className="px-4 py-4 sm:px-6">
+              <dt className="text-xs text-slate-500 dark:text-slate-400">{s.label}</dt>
+              <dd className="mt-0.5 font-display text-xl font-semibold tabular-nums text-slate-900 dark:text-white">{s.value}</dd>
             </div>
+          ))}
+        </dl>
+      </Card>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{submitting ? 'Scoring...' : 'Save & Score Workout'}</span>
-            </button>
-          </div>
-        </form>
-      </div>
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        <div className="space-y-6 xl:col-span-5">
+          <Card aria-labelledby="log-title">
+            <CardHeader>
+              <div>
+                <CardTitle id="log-title">Log a workout</CardTitle>
+                <CardDescription>Exposure is scored from duration, intensity and setting.</CardDescription>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={submit} noValidate className="grid grid-cols-2 gap-4">
+                <Field label="Title" optional className="col-span-2">
+                  {(p) => <Input {...p} maxLength={100} value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="Morning park run" />}
+                </Field>
+                <Field label="Type" className="col-span-2 sm:col-span-1">
+                  {(p) => (
+                    <Select {...p} value={form.activityType} onChange={(e) => set('activityType', e.target.value)}>
+                      {ACTIVITY_TYPES.map((t) => (
+                        <option key={t}>{t}</option>
+                      ))}
+                    </Select>
+                  )}
+                </Field>
+                <Field label="Minutes" error={errors.duration} className="col-span-2 sm:col-span-1">
+                  {(p) => <Input {...p} inputMode="numeric" value={form.duration} onChange={(e) => set('duration', e.target.value.replace(/[^0-9]/g, '').slice(0, 3))} />}
+                </Field>
+                <Field label="Distance (km)" optional error={errors.distance}>
+                  {(p) => <Input {...p} inputMode="decimal" value={form.distance} onChange={(e) => set('distance', e.target.value.replace(/[^0-9.]/g, '').slice(0, 6))} placeholder="5.0" />}
+                </Field>
+                <Field label="Avg heart rate" optional error={errors.heartRate} hint={ble.status === 'connected' ? 'Live from your strap' : undefined}>
+                  {(p) => <Input {...p} inputMode="numeric" value={form.heartRate} onChange={(e) => set('heartRate', e.target.value.replace(/[^0-9]/g, '').slice(0, 3))} placeholder="BPM" />}
+                </Field>
+                <div className="col-span-2">
+                  <p className="mb-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300" id="setting-label">
+                    Setting
+                  </p>
+                  <SegmentedControl
+                    label="Setting"
+                    value={form.outdoor}
+                    onChange={(v) => set('outdoor', v)}
+                    options={[
+                      { value: 'outdoor', label: 'Outdoors' },
+                      { value: 'indoor', label: 'Indoors (filtered)' },
+                    ]}
+                  />
+                </div>
+                <div className="col-span-2 flex justify-end border-t border-slate-100 pt-4 dark:border-slate-800">
+                  <Button type="submit" variant="primary" disabled={saving}>
+                    {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Plus className="h-4 w-4" aria-hidden="true" />}
+                    Save workout
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
 
-      {/* Private Activity Ledger */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-[var(--accent-primary)]" />
-            <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-              Private Workout & Respiratory Exposure Ledger
-            </h3>
-          </div>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Visible only to you
-          </span>
+          <Card className="p-5">
+            <div className="flex gap-3">
+              <FileUp className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+              <div className="space-y-1.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400">
+                <p className="font-semibold text-slate-900 dark:text-white">Import from any app</p>
+                <p>
+                  <strong className="font-medium text-slate-800 dark:text-slate-200">Strava:</strong> export an activity as GPX, or import <code className="font-mono text-xs">activities.csv</code> from your account archive.
+                </p>
+                <p>
+                  <strong className="font-medium text-slate-800 dark:text-slate-200">Garmin, Polar, Fitbit, Apple Health:</strong> export GPX or a CSV list (title, duration, distance, heart rate and date are detected, up to 25 rows).
+                </p>
+              </div>
+            </div>
+          </Card>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/60">
-                <th className="py-3 pl-5 pr-3">Session</th>
-                <th className="py-3 px-3">Setting</th>
-                <th className="py-3 px-3 text-right">Duration</th>
-                <th className="py-3 px-3 text-right">Distance</th>
-                <th className="py-3 px-3 text-right">PM2.5</th>
-                <th className="py-3 px-3">Respiratory Load</th>
-                <th className="py-3 pl-3 pr-5 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-              {loading ? (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-xs text-slate-500">
-                    Loading your workouts...
-                  </td>
-                </tr>
-              ) : activities.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-xs text-slate-500">
-                    No workouts yet. Import a GPX/CSV export, pair a heart-rate strap, or log a session above.
-                  </td>
-                </tr>
-              ) : (
-                activities.map((act) => (
-                  <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-3.5 pl-5 pr-3">
-                      <p className="font-medium text-slate-900 dark:text-white">{act.title}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {act.activityType} · {act.provider.replace('_', ' ')}
-                        {act.avgHeartRate ? ` · ${act.avgHeartRate} BPM` : ''}
+        <Card aria-labelledby="ledger-title" className="xl:col-span-7">
+          <CardHeader>
+            <div>
+              <CardTitle id="ledger-title">Your workouts</CardTitle>
+              <CardDescription>Stored only on this device.</CardDescription>
+            </div>
+            <Activity className="h-4 w-4 text-slate-400" aria-hidden="true" />
+          </CardHeader>
+          <CardContent>
+            {status === 'error' ? (
+              <Alert tone="danger" action={<Button size="sm" onClick={load}><RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />Retry</Button>}>
+                {loadError}
+              </Alert>
+            ) : status === 'loading' ? (
+              <div className="space-y-3">
+                {[0, 1, 2].map((k) => (
+                  <Skeleton key={k} className="h-16 w-full" />
+                ))}
+              </div>
+            ) : activities.length === 0 ? (
+              <EmptyState icon={Activity} title="No workouts yet" description="Log a session, import a GPX/CSV file, or pair a heart-rate strap." />
+            ) : (
+              <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                {activities.map((a) => (
+                  <li key={a.id} className="flex gap-3 py-4 first:pt-0 last:pb-0">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">{a.title}</p>
+                        <Badge tone={LOAD_TONE[a.respiratoryLoadIndex]}>{a.respiratoryLoadIndex} load</Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                        {new Date(a.recordedAt).toLocaleDateString([], { month: 'short', day: 'numeric' })} · {a.activityType} · {a.durationMin} min
+                        {a.distanceKm > 0 ? ` · ${formatDistance(a.distanceKm, user.preferences.distanceUnit)}` : ''}
+                        {a.avgHeartRate ? ` · ${a.avgHeartRate} BPM` : ''} · {a.outdoor ? 'Outdoors' : 'Indoors'} · {a.ambientPm25} µg/m³ · {PROVIDER_LABEL[a.provider]}
                       </p>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 max-w-md leading-relaxed">
-                        {act.guidanceNote}
-                      </p>
-                    </td>
-                    <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                      {act.outdoor ? 'Outdoor' : 'Indoor'}
-                    </td>
-                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {act.durationMin} min
-                    </td>
-                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {formatDistance(act.distanceKm, user.preferences.distanceUnit)}
-                    </td>
-                    <td className="py-3.5 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {act.ambientPm25} µg/m³
-                    </td>
-                    <td className={`py-3.5 px-3 text-xs font-semibold whitespace-nowrap ${getLoadBadgeStyle(act.respiratoryLoadIndex)}`}>
-                      {act.respiratoryLoadIndex} Load
-                    </td>
-                    <td className="py-3.5 pl-3 pr-5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteActivity(act.id)}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
-                        aria-label={`Delete ${act.title}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                      <p className={cn('mt-1.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400')}>{a.guidanceNote}</p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-8 shrink-0 px-0"
+                      onClick={() => remove(a)}
+                      disabled={deletingId === a.id}
+                      aria-label={`Delete ${a.title}`}
+                    >
+                      {deletingId === a.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </CardContent>
+        </Card>
       </div>
     </div>
   );

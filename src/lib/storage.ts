@@ -56,6 +56,15 @@ export function readJson<T>(key: string): T | null {
   }
 }
 
+/** Raw stored string (or null), for callers that cache on exact content. */
+export function readRaw(key: string): string | null {
+  try {
+    return backend().getItem(key);
+  } catch {
+    return null;
+  }
+}
+
 export function writeJson(key: string, value: unknown): void {
   try {
     backend().setItem(key, JSON.stringify(value));
@@ -124,7 +133,7 @@ export function saveSettings(patch: Partial<AppSettings>): AppSettings {
     // Keep only the non-secret preference on disk; keys stay in memory for this tab
     writeJson(SETTINGS_KEY, { ...DEFAULT_SETTINGS, geminiModel: next.geminiModel, rememberKeys: false });
   }
-  settingsListeners.forEach((fn) => fn(next));
+  for (const fn of settingsListeners) fn(next);
   return next;
 }
 
@@ -144,6 +153,7 @@ export function reloadSettings(): AppSettings {
     !stored.rememberKeys && previous
       ? { ...stored, geminiApiKey: previous.geminiApiKey, openMeteoApiKey: previous.openMeteoApiKey }
       : stored;
-  settingsListeners.forEach((fn) => fn(inMemorySettings!));
-  return inMemorySettings;
+  const current = inMemorySettings;
+  for (const fn of settingsListeners) fn(current);
+  return current;
 }

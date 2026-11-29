@@ -7,6 +7,10 @@
  * server-side secrets. Method names mirror the previous REST client so views stay simple.
  */
 import { z } from 'zod';
+
+// Our CSP forbids eval. Zod otherwise probes `new Function` for a JIT fast path, which strict CSPs
+// report as a violation even though the error is caught. Validation results are identical.
+z.config({ jitless: true });
 import type {
   AiActionPlan,
   AirQualityData,
@@ -22,7 +26,27 @@ import type {
   UserAccount,
   WorkspacePreferences,
 } from '../types';
-import { readJson, reloadSettings, removeKey, resetStorageState, SETTINGS_KEY, writeJson } from './storage.ts';
+import {
+  MAX_CHAT_MESSAGES,
+  MAX_HEALTH_MEMORIES,
+  MAX_CUSTOM_CHALLENGES,
+  MAX_ACTIVITIES,
+  MAX_COMPLETIONS,
+  ACTIVITIES_SHOWN,
+  householdSchema,
+  preferencesSchema,
+  privacySchema,
+  DEFAULT_PREFERENCES,
+  DEFAULT_PRIVACY,
+  DEFAULT_HOUSEHOLD,
+  memoryCategory,
+  challengeCategory,
+  challengeDifficulty,
+  emptyData,
+  parseData,
+} from './schemas.ts';
+import type { LocalData, StoredChallenge, StoredUser } from './schemas.ts';
+import { readJson, readRaw, reloadSettings, removeKey, resetStorageState, SETTINGS_KEY, writeJson } from './storage.ts';
 import { fetchAirQuality, geocodeCity, searchCities, WINTER_SMOG_PRESETS } from './airQuality.ts';
 // The Gemini SDK is large: load the AI module only when advice is actually generated
 const loadAi = () => import('./ai.ts');
@@ -48,265 +72,49 @@ export class ApiError extends Error {
 }
 
 export const DATA_KEY = 'breathewise:data:v1';
-export const DATA_VERSION = 1;
+export { DATA_VERSION } from './schemas.ts';
 
-const MAX_CHAT_MESSAGES = 200;
-const MAX_HEALTH_MEMORIES = 100;
-const MAX_CUSTOM_CHALLENGES = 30;
-const MAX_ACTIVITIES = 200;
-const MAX_COMPLETIONS = 3000;
-const ACTIVITIES_SHOWN = 50;
+export const RECOVERY_KEY = 'breathewise:data:recovery';
 
-// ---------------------------------------------------------------------------
-// Stored data schema (validated on every load and on backup import)
-// ---------------------------------------------------------------------------
-
-const str = (max: number) => z.string().max(max);
-const isoDate = z.string().max(40);
-
-const householdSchema = z.object({
-  city: str(80).min(1),
-  neighborhood: str(80).min(1),
-  latitude: z.number().min(-90).max(90),
-  longitude: z.number().min(-180).max(180),
-  householdSize: z.number().int().min(1).max(20),
-  hasChildren: z.boolean(),
-  hasSeniors: z.boolean(),
-  respiratorySensitivity: z.enum(['none', 'mild', 'asthma_copd']),
-  commuteMode: z.enum(['car_petrol', 'car_ev', 'public_transit', 'bicycle_walk', 'remote']),
-  homeHeating: z.enum(['gas_furnace', 'wood_stove', 'electric_heat_pump', 'district_heating']),
-  hasAirPurifier: z.boolean(),
-  cookingFuel: z.enum(['gas', 'induction_electric', 'biomass']),
-});
-
-const preferencesSchema = z.object({
-  theme: z.enum(['light', 'dark']),
-  accent: z.enum(['teal', 'nordic', 'pine', 'amber']),
-  density: z.enum(['comfortable', 'compact']),
-  aqiScale: z.enum(['us', 'eu']),
-  tempUnit: z.enum(['c', 'f']),
-  distanceUnit: z.enum(['km', 'mi']),
-  reducedMotion: z.boolean(),
-});
-
-const privacySchema = z.object({
-  leaderboardOptIn: z.boolean(),
-  anonymousMode: z.boolean(),
-  shareNeighborhoodOnCard: z.boolean(),
-  fitnessDataOptIn: z.boolean(),
-});
-
-const DEFAULT_PREFERENCES: WorkspacePreferences = {
-  theme: 'light',
-  accent: 'teal',
-  density: 'comfortable',
-  aqiScale: 'us',
-  tempUnit: 'c',
-  distanceUnit: 'km',
-  reducedMotion: false,
-};
-
-const DEFAULT_PRIVACY: UserAccount['privacy'] = {
-  leaderboardOptIn: true,
-  anonymousMode: false,
-  shareNeighborhoodOnCard: true,
-  fitnessDataOptIn: true,
-};
-
-const DEFAULT_HOUSEHOLD: UserAccount['profile'] = {
-  city: 'New Delhi',
-  neighborhood: 'Central District',
-  latitude: 28.6139,
-  longitude: 77.209,
-  householdSize: 3,
-  hasChildren: false,
-  hasSeniors: false,
-  respiratorySensitivity: 'mild',
-  commuteMode: 'public_transit',
-  homeHeating: 'electric_heat_pump',
-  hasAirPurifier: false,
-  cookingFuel: 'gas',
-};
-
-const storedUserSchema = z.object({
-  id: str(80).min(1),
-  displayName: str(60).min(1),
-  anonymousHandle: str(40).min(1),
-  isDemo: z.boolean(),
-  points: z.number().int().min(0).max(10_000_000),
-  streakDays: z.number().int().min(0).max(100_000),
-  lastCompletionDate: z.string().max(10).nullable(),
-  co2SavedKg: z.number().min(0).max(10_000_000),
-  completedChallengesCount: z.number().int().min(0).max(10_000_000),
-  createdAt: isoDate,
-  profile: householdSchema.catch(DEFAULT_HOUSEHOLD),
-  preferences: preferencesSchema.catch(DEFAULT_PREFERENCES),
-  privacy: privacySchema.catch(DEFAULT_PRIVACY),
-});
-type StoredUser = z.infer<typeof storedUserSchema>;
-
-const healthProfileSchema = z.object({
-  conditions: z.array(str(60).min(1)).max(20),
-  pollutantTriggers: z.array(str(60).min(1)).max(20),
-  medications: z.array(str(80).min(1)).max(20),
-  additionalNotes: str(600),
-});
-
-const memoryCategory = z.enum(['condition', 'allergy_trigger', 'medication', 'lifestyle_constraint']);
-const memorySchema = z.object({
-  id: str(80),
-  category: memoryCategory,
-  fact: str(180).min(1),
-  source: z.enum(['chat', 'manual']),
-  createdAt: isoDate,
-});
-
-const chatSchema = z.object({
-  id: str(80),
-  role: z.enum(['user', 'assistant']),
-  content: str(8000),
-  createdAt: isoDate,
-});
-
-const challengeCategory = z.enum(['Mobility', 'Indoor Air', 'Energy & Heating', 'Community Action']);
-const challengeDifficulty = z.enum(['Starter', 'Standard', 'High Impact']);
-const customChallengeSchema = z.object({
-  id: str(80),
-  title: str(90).min(4),
-  description: str(320).min(10),
-  category: challengeCategory,
-  difficulty: challengeDifficulty,
-  points: z.number().int().min(15).max(150),
-  co2SavedKg: z.number().min(0.1).max(25),
-  pm25ImpactNote: str(240).min(6),
-  createdAt: isoDate,
-});
-type StoredChallenge = z.infer<typeof customChallengeSchema>;
-
-const completionSchema = z.object({
-  challengeId: str(80),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  pointsAwarded: z.number().min(0).max(1000),
-  co2SavedKg: z.number().min(0).max(100),
-  title: str(90),
-  createdAt: isoDate,
-});
-
-const activitySchema = z.object({
-  id: str(80),
-  provider: z.enum(['gpx_import', 'csv_import', 'ble_sensor', 'manual', 'sample']),
-  title: str(100).min(1),
-  activityType: str(40).min(1),
-  durationMin: z.number().int().min(1).max(1440),
-  distanceKm: z.number().min(0).max(1000),
-  avgHeartRate: z.number().int().min(30).max(240).nullable(),
-  outdoor: z.boolean(),
-  recordedAt: isoDate,
-  ambientPm25: z.number().min(0).max(2000),
-  respiratoryLoadIndex: z.enum(['Low', 'Moderate', 'Elevated', 'High']),
-  guidanceNote: str(600),
-});
-
-// Generated plans/advice are re-rendered as-is; check their outline and drop them if malformed.
-const planSchema = z
-  .object({
-    id: z.string(),
-    generatedAt: z.string(),
-    city: z.string(),
-    aqiSnapshot: z.number(),
-    executiveSummary: z.string(),
-    dailyRoutines: z.array(z.object({ title: z.string(), action: z.string() }).passthrough()),
-    indoorHacks: z.array(z.object({ title: z.string(), steps: z.array(z.string()) }).passthrough()),
-    sustainableAlternatives: z.array(z.object({ currentHabit: z.string() }).passthrough()),
-    suggestedChallenge: z.object({ title: z.string(), description: z.string(), points: z.number(), co2SavedKg: z.number() }),
-  })
-  .passthrough();
-
-const adviceSchema = z
-  .object({
-    id: z.string(),
-    generatedAt: z.string(),
-    city: z.string(),
-    headline: z.string(),
-    overallRiskNote: z.string(),
-    medicationReminders: z.array(z.string()),
-    triggerExposureBreakdown: z.array(z.object({ trigger: z.string(), status: z.string(), forecastNote: z.string() })),
-    dayByDayForecast: z.array(
-      z
-        .object({ dayLabel: z.string(), verdict: z.string(), carryChecklist: z.array(z.string()), triggerAlerts: z.array(z.string()) })
-        .passthrough()
-    ),
-    clinicalDisclaimer: z.string(),
-  })
-  .passthrough();
-
-/** Keeps the valid items of an array and silently drops corrupt ones. */
-function lenientArray<T extends z.ZodTypeAny>(item: T, max: number) {
-  return z
-    .array(z.unknown())
-    .catch([])
-    .transform((items) =>
-      items
-        .map((it) => item.safeParse(it))
-        .filter((r): r is z.ZodSafeParseSuccess<z.infer<T>> => r.success)
-        .map((r) => r.data)
-        .slice(-max)
-    );
+/**
+ * Before falling back to empty data, keep an untouched copy of anything we couldn't read, so a
+ * later save can never silently destroy a user's history. (One copy; the first is kept.)
+ */
+function preserveUnreadable(raw: unknown): void {
+  try {
+    if (readJson<unknown>(RECOVERY_KEY) === null) writeJson(RECOVERY_KEY, { savedAt: new Date().toISOString(), raw });
+  } catch {
+    // storage full: nothing more we can do safely
+  }
 }
 
-const EMPTY_HEALTH: HealthConditionProfile = { conditions: [], pollutantTriggers: [], medications: [], additionalNotes: '' };
-
-const localDataSchema = z.object({
-  version: z.literal(DATA_VERSION),
-  user: storedUserSchema.nullable().catch(null),
-  healthProfile: healthProfileSchema.catch(EMPTY_HEALTH),
-  healthMemories: lenientArray(memorySchema, MAX_HEALTH_MEMORIES),
-  chat: lenientArray(chatSchema, MAX_CHAT_MESSAGES),
-  plan: planSchema.nullable().catch(null),
-  advice: adviceSchema.nullable().catch(null),
-  customChallenges: lenientArray(customChallengeSchema, MAX_CUSTOM_CHALLENGES),
-  completions: lenientArray(completionSchema, MAX_COMPLETIONS),
-  activities: lenientArray(activitySchema, MAX_ACTIVITIES),
-});
-
-interface LocalData {
-  version: typeof DATA_VERSION;
-  user: StoredUser | null;
-  healthProfile: HealthConditionProfile;
-  healthMemories: HealthMemoryFact[];
-  chat: ChatMessage[];
-  plan: AiActionPlan | null;
-  advice: PersonalizedHealthAdvice | null;
-  customChallenges: StoredChallenge[];
-  completions: z.infer<typeof completionSchema>[];
-  activities: FitnessActivity[];
-}
-
-function emptyData(): LocalData {
-  return {
-    version: DATA_VERSION,
-    user: null,
-    healthProfile: { ...EMPTY_HEALTH },
-    healthMemories: [],
-    chat: [],
-    plan: null,
-    advice: null,
-    customChallenges: [],
-    completions: [],
-    activities: [],
-  };
-}
-
-function parseData(raw: unknown): LocalData | null {
-  const parsed = localDataSchema.safeParse(raw);
-  return parsed.success ? (parsed.data as unknown as LocalData) : null;
-}
+/**
+ * Parse cache keyed on the exact stored string: storage is still read on every call (so other
+ * tabs' writes are seen), but the JSON parse + schema validation only runs when it changed.
+ */
+let parseCache: { raw: string; data: LocalData } | null = null;
 
 /** Reads the latest data from storage (always fresh, so multiple tabs stay consistent). */
 function load(): LocalData {
-  const raw = readJson<unknown>(DATA_KEY);
-  if (!raw) return emptyData();
-  return parseData(raw) ?? emptyData();
+  const rawText = readRaw(DATA_KEY);
+  if (!rawText) return emptyData();
+  if (parseCache && parseCache.raw === rawText) return structuredClone(parseCache.data);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawText);
+  } catch {
+    raw = rawText;
+  }
+  const parsed = parseData(raw);
+  const hadUser = typeof raw === 'object' && raw !== null && (raw as { user?: unknown }).user != null;
+  if (!parsed || (hadUser && !parsed.user)) {
+    console.warn('[storage] Saved data could not be fully read; a recovery copy was kept.');
+    preserveUnreadable(raw);
+    parseCache = null;
+    return parsed ?? emptyData();
+  }
+  parseCache = { raw: rawText, data: structuredClone(parsed) };
+  return parsed;
 }
 
 function save(data: LocalData): void {
@@ -570,12 +378,18 @@ export const api = {
     }
   },
 
-  getAirQuality: async (lat: number, lon: number, city: string, country = ''): Promise<{ airQuality: AirQualityData }> => {
+  getAirQuality: async (
+    lat: number,
+    lon: number,
+    city: string,
+    country = '',
+    options: { force?: boolean } = {}
+  ): Promise<{ airQuality: AirQualityData }> => {
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
       throw new ApiError('Valid latitude and longitude are required.', 400);
     }
     try {
-      return { airQuality: await fetchAirQuality(lat, lon, city.slice(0, 80) || 'Your city', country.slice(0, 80)) };
+      return { airQuality: await fetchAirQuality(lat, lon, city.slice(0, 80) || 'Your city', country.slice(0, 80), options) };
     } catch (err) {
       const msg = err instanceof Error && /API key/i.test(err.message) ? err.message : null;
       throw new ApiError(msg || 'Live atmospheric feed temporarily unreachable. Please retry shortly.', 502);
@@ -913,18 +727,22 @@ export const api = {
   // ----- Privacy & data portability ----------------------------------------
 
   /** Full backup of this browser's BreatheWise data (API keys are never included). */
-  exportPrivacyData: async (): Promise<Record<string, unknown>> => ({
-    app: 'BreatheWise',
-    exportedAt: new Date().toISOString(),
-    data: load(),
-  }),
+  exportPrivacyData: async (): Promise<Record<string, unknown>> => {
+    const recovery = readJson<unknown>(RECOVERY_KEY);
+    return {
+      app: 'BreatheWise',
+      exportedAt: new Date().toISOString(),
+      data: load(),
+      ...(recovery ? { unreadableDataRecovered: recovery } : {}),
+    };
+  },
 
   /** Restores a backup produced by exportPrivacyData, replacing data in this browser. */
   importPrivacyData: async (raw: unknown): Promise<{ user: UserAccount }> => {
     const candidate =
       raw && typeof raw === 'object' && 'data' in (raw as Record<string, unknown>) ? (raw as { data: unknown }).data : raw;
     const parsed = parseData(candidate);
-    if (!parsed || !parsed.user) {
+    if (!parsed?.user) {
       throw new ApiError('This file is not a valid BreatheWise backup.', 400);
     }
     save(parsed);
@@ -940,6 +758,7 @@ export const api = {
   /** Erases the profile and all records from this browser; optionally the saved API keys too. */
   deleteAllData: async (options: { includeKeys?: boolean } = {}): Promise<{ ok: boolean }> => {
     removeKey(DATA_KEY);
+    removeKey(RECOVERY_KEY);
     if (options.includeKeys) {
       removeKey(SETTINGS_KEY);
       resetStorageState();

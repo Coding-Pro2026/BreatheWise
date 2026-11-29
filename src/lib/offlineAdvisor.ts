@@ -418,7 +418,9 @@ export function extractHealthMemoriesHeuristic(
   message: string
 ): Array<{ category: HealthMemoryFact['category']; fact: string }> {
   const sentences = message
-    .split(/(?<=[.!?])\s+|\n+/)
+    // Sentence split without regex lookbehind (unsupported in Safari < 16.4, where it breaks parsing of this whole module)
+    .replace(/([.!?])\s+/g, '$1\n')
+    .split(/\n+/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 8 && s.length <= 220);
 

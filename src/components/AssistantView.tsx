@@ -1,23 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Plus,
-  RefreshCw,
-  Send,
-  SlidersHorizontal,
-  Sparkles,
-  Trash2,
-} from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { Check, Leaf, Loader2, Plus, RotateCcw, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
-import type {
-  AirQualityData,
-  AiActionPlan,
-  ChatMessage,
-  HouseholdProfile,
-  UserAccount,
-} from '../types';
+import { errorMessage } from '../lib/errors';
+import { cn } from '../lib/cn';
+import { describeCo2 } from '../lib/impact';
+import { keyed } from '../lib/keys';
+import { ChatPanel } from './common/ChatPanel';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { Dialog } from './ui/dialog';
+import { Field, Input, Select, Switch } from './ui/field';
+import { Alert, Badge, EmptyState, PageHeader } from './ui/feedback';
+import { SegmentedControl } from './ui/segmented-control';
+import { Skeleton } from './ui/skeleton';
+import { useToast } from './ui/toast';
+import type { AirQualityData, AiActionPlan, HouseholdProfile, UserAccount } from '../types';
 import indoorImage from '../assets/images/indoor_air_sanctuary_1795952690189.jpg';
 
 interface AssistantViewProps {
@@ -28,122 +26,218 @@ interface AssistantViewProps {
   onOpenKeys: () => void;
 }
 
+type CostFilter = 'All' | 'Free' | 'Budget' | 'Moderate';
+
 const QUICK_QUESTIONS = [
   'How do I build a budget Corsi-Rosenthal air box for our bedroom tonight?',
-  'When is the safest time today to walk our kids to school or open windows?',
-  'How much PM2.5 does cooking on a gas stove add, and how do we cut it fast?',
-  'Is an outdoor jog safe right now or should I switch to indoor training?',
+  'When is the safest time today to walk the kids to school or open windows?',
+  'How much PM2.5 does cooking on a gas stove add, and how do we cut it?',
 ];
 
-export function AssistantView({
+const COMMUTE: Record<HouseholdProfile['commuteMode'], string> = {
+  car_petrol: 'Petrol / diesel car',
+  car_ev: 'Electric car',
+  public_transit: 'Public transit',
+  bicycle_walk: 'Walk / bicycle',
+  remote: 'Work from home',
+};
+const HEATING: Record<HouseholdProfile['homeHeating'], string> = {
+  electric_heat_pump: 'Electric / heat pump',
+  gas_furnace: 'Gas furnace',
+  district_heating: 'District heating',
+  wood_stove: 'Wood / solid fuel stove',
+};
+const COOKING: Record<HouseholdProfile['cookingFuel'], string> = {
+  gas: 'Gas / LPG',
+  induction_electric: 'Induction / electric',
+  biomass: 'Solid fuel / biomass',
+};
+const SENSITIVITY: Record<HouseholdProfile['respiratorySensitivity'], string> = {
+  none: 'None reported',
+  mild: 'Mild allergies / winter cough',
+  asthma_copd: 'Asthma / COPD',
+};
+
+function HouseholdDialog({
+  open,
+  onClose,
   user,
-  airQuality,
-  onUserUpdated,
-  onChallengeAdded,
-  onOpenKeys,
-}: AssistantViewProps) {
+  onSaved,
+}: {
+  open: boolean;
+  onClose: () => void;
+  user: UserAccount;
+  onSaved: (user: UserAccount) => void;
+}) {
+  const toast = useToast();
+  const [draft, setDraft] = useState<HouseholdProfile>(user.profile);
+  // Text state for the number field so it can be cleared while typing
+  const [sizeText, setSizeText] = useState(String(user.profile.householdSize));
+  const [errors, setErrors] = useState<{ size?: string; neighborhood?: string }>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setDraft(user.profile);
+      setSizeText(String(user.profile.householdSize));
+      setErrors({});
+    }
+  }, [open, user.profile]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const size = Number(sizeText);
+    const nextErrors: typeof errors = {};
+    if (!Number.isInteger(size) || size < 1 || size > 20) nextErrors.size = 'Enter a whole number from 1 to 20.';
+    if (!draft.neighborhood.trim()) nextErrors.neighborhood = 'Enter your neighborhood or district.';
+    setErrors(nextErrors);
+    if (Object.keys(nextErrors).length > 0) return;
+    setSaving(true);
+    try {
+      const { user: updated } = await api.updateProfile({
+        profile: { ...draft, householdSize: size, neighborhood: draft.neighborhood.trim() },
+      });
+      onSaved(updated);
+      toast.success('Household saved. Regenerate your plan to apply it.');
+      onClose();
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not save your household.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const set = <K extends keyof HouseholdProfile>(key: K, value: HouseholdProfile[K]) => setDraft((prev) => ({ ...prev, [key]: value }));
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      busy={saving}
+      size="lg"
+      title="Household"
+      description="Plans are tailored to who lives with you and how you commute, heat and cook."
+      footer={
+        <>
+          <Button onClick={onClose} disabled={saving}>
+            Cancel
+          </Button>
+          <Button variant="primary" type="submit" form="household-form" disabled={saving}>
+            {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+            Save household
+          </Button>
+        </>
+      }
+    >
+      <form id="household-form" onSubmit={save} noValidate className="grid gap-4 sm:grid-cols-2">
+        <Field label="Neighborhood or district" error={errors.neighborhood}>
+          {(p) => <Input {...p} maxLength={80} value={draft.neighborhood} onChange={(e) => set('neighborhood', e.target.value)} />}
+        </Field>
+        <Field label="People in household" error={errors.size}>
+          {(p) => <Input {...p} inputMode="numeric" value={sizeText} onChange={(e) => setSizeText(e.target.value.replace(/[^0-9]/g, '').slice(0, 2))} />}
+        </Field>
+        <Field label="Respiratory sensitivity">
+          {(p) => (
+            <Select {...p} value={draft.respiratorySensitivity} onChange={(e) => set('respiratorySensitivity', e.target.value as HouseholdProfile['respiratorySensitivity'])}>
+              {Object.entries(SENSITIVITY).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <Field label="Main commute">
+          {(p) => (
+            <Select {...p} value={draft.commuteMode} onChange={(e) => set('commuteMode', e.target.value as HouseholdProfile['commuteMode'])}>
+              {Object.entries(COMMUTE).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <Field label="Home heating">
+          {(p) => (
+            <Select {...p} value={draft.homeHeating} onChange={(e) => set('homeHeating', e.target.value as HouseholdProfile['homeHeating'])}>
+              {Object.entries(HEATING).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <Field label="Cooking fuel">
+          {(p) => (
+            <Select {...p} value={draft.cookingFuel} onChange={(e) => set('cookingFuel', e.target.value as HouseholdProfile['cookingFuel'])}>
+              {Object.entries(COOKING).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <div className="divide-y divide-slate-100 sm:col-span-2 dark:divide-slate-800">
+          <Switch label="Children at home" checked={draft.hasChildren} onChange={(v) => set('hasChildren', v)} />
+          <Switch label="Older adults at home" checked={draft.hasSeniors} onChange={(v) => set('hasSeniors', v)} />
+          <Switch label="Air purifier (HEPA) available" checked={draft.hasAirPurifier} onChange={(v) => set('hasAirPurifier', v)} />
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+export function AssistantView({ user, airQuality, onUserUpdated, onChallengeAdded, onOpenKeys }: AssistantViewProps) {
+  const toast = useToast();
   const [plan, setPlan] = useState<AiActionPlan | null>(null);
-  const [planLoading, setPlanLoading] = useState(true);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<CostFilter>('All');
+  const [householdOpen, setHouseholdOpen] = useState(false);
+  const [challengeState, setChallengeState] = useState<'idle' | 'adding' | 'added'>('idle');
+  const [imgFailed, setImgFailed] = useState(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [chatInput, setChatInput] = useState('');
-  const [chatLoading, setChatLoading] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
-  const [rememberedNotice, setRememberedNotice] = useState<string | null>(null);
-
-  const [hackFilter, setHackFilter] = useState<'All' | 'Free' | 'Budget' | 'Moderate'>('All');
-  const [showProfileEditor, setShowProfileEditor] = useState(false);
-  const [profileDraft, setProfileDraft] = useState<HouseholdProfile>(user.profile);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [profileSavedToast, setProfileSavedToast] = useState(false);
-  const [addingChallenge, setAddingChallenge] = useState(false);
-  const [challengeAdded, setChallengeAdded] = useState(false);
-  const [indoorImgFailed, setIndoorImgFailed] = useState(false);
-
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
-
-  // Re-sync the editor only when the saved profile actually changes (not on unrelated user updates
-  // like a theme toggle), so unsaved edits are not wiped out.
-  const profileKey = JSON.stringify(user.profile);
-  useEffect(() => {
-    setProfileDraft(user.profile);
-  }, [profileKey]);
-
-  useEffect(() => {
-    if (!rememberedNotice) return;
-    const t = window.setTimeout(() => setRememberedNotice(null), 6000);
-    return () => window.clearTimeout(t);
-  }, [rememberedNotice]);
-
-  useEffect(() => {
-    if (!profileSavedToast) return;
-    const t = window.setTimeout(() => setProfileSavedToast(false), 2500);
-    return () => window.clearTimeout(t);
-  }, [profileSavedToast]);
-
-  useEffect(() => {
-    let active = true;
-    Promise.all([api.getSavedPlan(), api.getChatHistory()])
-      .then(([planRes, chatRes]) => {
-        if (!active) return;
-        setPlan(planRes.plan);
-        setMessages(chatRes.messages);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setPlanError(err instanceof Error ? err.message : 'Unable to load assistant history.');
-      })
-      .finally(() => {
-        if (active) setPlanLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+  const load = useCallback(async () => {
+    setStatus('loading');
+    setLoadError(null);
+    try {
+      const { plan: saved } = await api.getSavedPlan();
+      setPlan(saved);
+      setStatus('ready');
+    } catch (err) {
+      setLoadError(errorMessage(err, 'Could not load your saved plan.'));
+      setStatus('error');
+    }
   }, []);
 
-  // Scroll only the chat panel (not the whole page) to the newest message
   useEffect(() => {
-    const el = chatScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, chatLoading]);
+    load();
+  }, [load]);
 
-  const handleGeneratePlan = async () => {
+  const generate = async () => {
     setGenerating(true);
     setPlanError(null);
-    setChallengeAdded(false);
     try {
-      const { plan: freshPlan } = await api.generatePlan();
-      setPlan(freshPlan);
+      const { plan: fresh } = await api.generatePlan();
+      setPlan(fresh);
+      setChallengeState('idle');
+      setFilter('All');
+      toast.success('Your plan for today is ready.');
     } catch (err) {
-      setPlanError(err instanceof Error ? err.message : 'Could not generate AI plan.');
+      setPlanError(errorMessage(err, 'Could not generate a plan.'));
     } finally {
       setGenerating(false);
     }
   };
 
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingProfile(true);
-    setPlanError(null);
-    try {
-      const { user: updated } = await api.updateProfile({
-        profile: { ...profileDraft, neighborhood: profileDraft.neighborhood.trim() || user.profile.neighborhood },
-      });
-      onUserUpdated(updated);
-      setProfileSavedToast(true);
-    } catch (err) {
-      setPlanError(err instanceof Error ? err.message : 'Failed to update household profile.');
-    } finally {
-      setSavingProfile(false);
-    }
-  };
-
-  const handleAddSuggestedChallenge = async () => {
-    if (!plan) return;
-    setAddingChallenge(true);
+  const addChallenge = async () => {
+    if (!plan || challengeState !== 'idle') return;
+    setChallengeState('adding');
     try {
       await api.createChallenge({
         title: plan.suggestedChallenge.title,
@@ -152,624 +246,240 @@ export function AssistantView({
         difficulty: 'Standard',
         points: plan.suggestedChallenge.points,
         co2SavedKg: plan.suggestedChallenge.co2SavedKg,
-        pm25ImpactNote: `Tailored for ${plan.city} (AQI ${plan.aqiSnapshot}) via BreatheWise AI Assistant.`,
+        pm25ImpactNote: `Suggested for ${plan.city} at AQI ${plan.aqiSnapshot}.`,
       });
-      setChallengeAdded(true);
+      setChallengeState('added');
       onChallengeAdded();
+      toast.success('Added to your challenges.');
     } catch (err) {
-      setPlanError(err instanceof Error ? err.message : 'Could not add challenge.');
-    } finally {
-      setAddingChallenge(false);
+      setChallengeState('idle');
+      toast.error(errorMessage(err, 'Could not add the challenge.'));
     }
   };
 
-  const handleSendChat = async (textOverride?: string) => {
-    const content = (textOverride ?? chatInput).trim();
-    if (!content || chatLoading) return;
-    setChatError(null);
-    setChatLoading(true);
-    if (!textOverride) setChatInput('');
-
-    try {
-      const { userMessage, assistantMessage, newlyRemembered, engine, fallbackReason } = await api.sendChatMessage(content);
-      setMessages((prev) => [...prev, userMessage, assistantMessage]);
-      setOfflineChatNotice(engine === 'offline' ? fallbackReason || 'Built-in guidance was used.' : null);
-      if (newlyRemembered && newlyRemembered.length > 0) {
-        setRememberedNotice(
-          `Saved to your Health Advisor memory: ${newlyRemembered.map((m) => m.fact).join('; ')}`
-        );
-      }
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Unable to reach AI advisor.');
-      if (!textOverride) setChatInput(content);
-    } finally {
-      setChatLoading(false);
-    }
-  };
-
-  const handleClearChat = async () => {
-    if (!window.confirm('Clear your entire private advisor chat history? This cannot be undone.')) return;
-    try {
-      await api.clearChatHistory();
-      setMessages([]);
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Unable to clear chat.');
-    }
-  };
-
-  const filteredHacks = plan
-    ? hackFilter === 'All'
-      ? plan.indoorHacks
-      : plan.indoorHacks.filter((h) => h.costTier === hackFilter)
-    : [];
+  const hacks = plan ? (filter === 'All' ? plan.indoorHacks : plan.indoorHacks.filter((h) => h.costTier === filter)) : [];
 
   return (
     <div className="space-y-6">
-      {/* Header & Household Context Customizer */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-              GenAI Smog & Low-Emission Action Planner
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-              Grounded in live {user.profile.city} conditions
-              {airQuality ? ` (AQI ${airQuality.current.usAqi}, PM2.5 ${airQuality.current.pm25} µg/m³)` : ''}{' '}
-              and tailored strictly to your private household profile.
-            </p>
-          </div>
+      <PageHeader
+        eyebrow="Health & AI"
+        title="Action planner"
+        description={`A low-emission plan for today, built from live ${user.profile.city} conditions${
+          airQuality ? ` (AQI ${airQuality.current.usAqi})` : ''
+        } and your household.`}
+        actions={
+          <>
+            <Button onClick={() => setHouseholdOpen(true)}>
+              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+              Household
+            </Button>
+            <Button variant="primary" onClick={generate} disabled={generating || status === 'loading'}>
+              {generating ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Sparkles className="h-4 w-4" aria-hidden="true" />}
+              {generating ? 'Building plan…' : plan ? 'Regenerate plan' : 'Build my plan'}
+            </Button>
+          </>
+        }
+      />
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowProfileEditor((v) => !v)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+      <HouseholdDialog open={householdOpen} onClose={() => setHouseholdOpen(false)} user={user} onSaved={onUserUpdated} />
+
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        <div className="space-y-6 xl:col-span-7" aria-busy={generating}>
+          {status === 'error' && (
+            <Alert
+              tone="danger"
+              title="Couldn’t load your plan"
+              action={
+                <Button size="sm" onClick={load}>
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retry
+                </Button>
+              }
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Household Profile</span>
-              {showProfileEditor ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
+              {loadError}
+            </Alert>
+          )}
+          {planError && (
+            <Alert tone="danger" title="Plan not generated" action={<Button size="sm" onClick={generate} disabled={generating}>Try again</Button>}>
+              {planError}
+            </Alert>
+          )}
 
-            <button
-              type="button"
-              onClick={handleGeneratePlan}
-              disabled={generating}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors whitespace-nowrap"
-            >
-              {generating ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5" />
-              )}
-              <span>{generating ? 'Synthesizing Plan...' : plan ? 'Regenerate Today’s Plan' : 'Generate Tailored Plan'}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Collapsible Household Setup Editor */}
-        {showProfileEditor && (
-          <form
-            onSubmit={handleSaveProfile}
-            className="mt-6 pt-6 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4"
-          >
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Neighborhood / District
-              </label>
-              <input
-                type="text"
-                maxLength={80}
-                value={profileDraft.neighborhood}
-                onChange={(e) => setProfileDraft({ ...profileDraft, neighborhood: e.target.value })}
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Household Size
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={profileDraft.householdSize}
-                onChange={(e) =>
-                  setProfileDraft({
-                    ...profileDraft,
-                    householdSize: Math.min(20, Math.max(1, Math.round(Number(e.target.value)) || 1)),
-                  })
-                }
-                className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Respiratory Sensitivity
-              </label>
-              <select
-                value={profileDraft.respiratorySensitivity}
-                onChange={(e) =>
-                  setProfileDraft({
-                    ...profileDraft,
-                    respiratorySensitivity: e.target.value as HouseholdProfile['respiratorySensitivity'],
-                  })
-                }
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              >
-                <option value="none">None reported</option>
-                <option value="mild">Mild allergies / winter cough</option>
-                <option value="asthma_copd">Asthma / COPD / high sensitivity</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Primary Commute
-              </label>
-              <select
-                value={profileDraft.commuteMode}
-                onChange={(e) =>
-                  setProfileDraft({
-                    ...profileDraft,
-                    commuteMode: e.target.value as HouseholdProfile['commuteMode'],
-                  })
-                }
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              >
-                <option value="car_petrol">Petrol / Diesel Car</option>
-                <option value="car_ev">Electric Vehicle</option>
-                <option value="public_transit">Metro / Bus Transit</option>
-                <option value="bicycle_walk">Walk / Bicycle</option>
-                <option value="remote">Work From Home</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Home Heating
-              </label>
-              <select
-                value={profileDraft.homeHeating}
-                onChange={(e) =>
-                  setProfileDraft({
-                    ...profileDraft,
-                    homeHeating: e.target.value as HouseholdProfile['homeHeating'],
-                  })
-                }
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              >
-                <option value="electric_heat_pump">Electric / Heat Pump</option>
-                <option value="gas_furnace">Natural Gas Furnace</option>
-                <option value="district_heating">District Heating</option>
-                <option value="wood_stove">Wood / Solid Fuel Stove</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Cooking Fuel
-              </label>
-              <select
-                value={profileDraft.cookingFuel}
-                onChange={(e) =>
-                  setProfileDraft({
-                    ...profileDraft,
-                    cookingFuel: e.target.value as HouseholdProfile['cookingFuel'],
-                  })
-                }
-                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-              >
-                <option value="gas">Gas Range / LPG</option>
-                <option value="induction_electric">Induction / Electric</option>
-                <option value="biomass">Solid Fuel / Biomass</option>
-              </select>
-            </div>
-
-            <div className="md:col-span-2 flex flex-wrap items-center gap-5 pt-4">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profileDraft.hasChildren}
-                  onChange={(e) => setProfileDraft({ ...profileDraft, hasChildren: e.target.checked })}
-                  className="rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
-                />
-                <span>Children at home</span>
-              </label>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profileDraft.hasSeniors}
-                  onChange={(e) => setProfileDraft({ ...profileDraft, hasSeniors: e.target.checked })}
-                  className="rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
-                />
-                <span>Older adults at home</span>
-              </label>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profileDraft.hasAirPurifier}
-                  onChange={(e) => setProfileDraft({ ...profileDraft, hasAirPurifier: e.target.checked })}
-                  className="rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
-                />
-                <span>HEPA purifier available</span>
-              </label>
-            </div>
-
-            <div className="md:col-span-2 lg:col-span-4 flex items-center justify-end gap-3 pt-2">
-              {profileSavedToast && (
-                <span className="text-xs text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1">
-                  <Check className="w-3.5 h-3.5" /> Saved privately
-                </span>
-              )}
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-950 rounded-lg hover:bg-slate-800 dark:hover:bg-white transition-colors"
-              >
-                {savingProfile ? 'Saving...' : 'Save Household Profile'}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {planError && (
-          <div className="mt-4 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-            {planError}
-          </div>
-        )}
-      </div>
-
-      {/* Main Split: Action Plan (Left 7 cols) + Live AI Advisor Chat (Right 5 cols) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 space-y-6">
-          {planLoading ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-              <div className="h-5 w-1/3 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
-              <div className="h-20 w-full bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
-              <div className="h-28 w-full bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
-            </div>
+          {status === 'loading' || (generating && !plan) ? (
+            <Card className="space-y-4 p-6" aria-label="Loading plan">
+              <Skeleton className="h-5 w-1/3" />
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-32 w-full" />
+            </Card>
           ) : !plan ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center">
-              <Sparkles className="w-8 h-8 text-[var(--accent-primary)] mx-auto mb-3" />
-              <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                Generate your personalized winter smog strategy
-              </h3>
-              <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto mt-2 mb-6 leading-relaxed">
-                BreatheWise analyzes {user.profile.city}’s live hourly PM2.5, wind speed, and your
-                home setup to build low-emission daily routines, indoor air hacks, and clear impact
-                explanations.
-              </p>
-              <button
-                type="button"
-                onClick={handleGeneratePlan}
-                disabled={generating}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>{generating ? 'Analyzing live air conditions...' : 'Generate My Daily Plan'}</span>
-              </button>
-            </div>
+            status === 'ready' && (
+              <Card className="p-6">
+                <EmptyState
+                  icon={Sparkles}
+                  title="No plan yet"
+                  description="Get routines, indoor air fixes and low-emission swaps for today, based on live air data and your household."
+                  action={
+                    <Button variant="primary" size="sm" onClick={generate} disabled={generating}>
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      Build my plan
+                    </Button>
+                  }
+                />
+              </Card>
+            )
           ) : (
-            <>
-              {/* Executive Briefing */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-2">
+            <div className={cn('space-y-6 transition-opacity duration-150', generating && 'opacity-50')}>
+              <Card className="p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                   <span>
-                    {plan.city} · Snapshot AQI {plan.aqiSnapshot}
+                    {plan.city} · AQI {plan.aqiSnapshot} · {new Date(plan.generatedAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}
                   </span>
-                  <span className="font-mono tabular-nums">
-                    Generated {new Date(plan.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
+                  <Badge tone={plan.engine === 'gemini' ? 'info' : 'neutral'}>{plan.engine === 'gemini' ? 'Gemini' : 'Built-in'}</Badge>
                 </div>
-                <p className="text-sm sm:text-base text-slate-800 dark:text-slate-200 leading-relaxed">
-                  {plan.executiveSummary}
-                </p>
-                {plan.engine === 'offline' && (
-                  <p className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
-                    <span>Built-in plan from live air data. {plan.fallbackReason || ''}</span>
-                    <button type="button" onClick={onOpenKeys} className="underline font-semibold">
-                      Open API Keys
+                <p className="mt-3 text-[15px] leading-7 text-slate-800 dark:text-slate-200">{plan.executiveSummary}</p>
+                {plan.engine === 'offline' && plan.fallbackReason && (
+                  <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                    {plan.fallbackReason}{' '}
+                    <button type="button" onClick={onOpenKeys} className="font-medium text-[var(--accent-strong)] underline-offset-2 hover:underline">
+                      API Keys
                     </button>
                   </p>
                 )}
-              </div>
+              </Card>
 
-              {/* Low-Emission Daily Routines */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white mb-1">
-                  Low-Emission Daily Routines
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-                  Sequenced around winter inversion cycles with direct health and emission outcomes.
-                </p>
-
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {plan.dailyRoutines.map((routine, idx) => (
-                    <div key={`${routine.timeWindow}-${idx}`} className="py-4 first:pt-0 last:pb-0">
-                      <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1.5">
-                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                          {routine.title}
-                        </h4>
-                        <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                          {routine.timeWindow} · -{routine.exposureReductionPct}% PM2.5 ·{' '}
-                          {routine.co2SavedKg} kg CO₂e
-                        </span>
-                      </div>
-                      <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                        {routine.action}
-                      </p>
-                      <div className="mt-2 text-xs text-slate-600 dark:text-slate-400 space-y-1">
-                        <p>
-                          <span className="font-semibold text-slate-800 dark:text-slate-200">
-                            Low-emission swap:
-                          </span>{' '}
-                          {routine.lowEmissionSwap}
-                        </p>
-                        <p>
-                          <span className="font-semibold text-slate-800 dark:text-slate-200">
-                            Direct impact:
-                          </span>{' '}
-                          {routine.directImpactExplanation}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Indoor Air Quality Hacks with Editorial Image */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="grid grid-cols-1 md:grid-cols-12 items-stretch border-b border-slate-200 dark:border-slate-800">
-                  <div className="md:col-span-5 relative min-h-[180px] bg-slate-100 dark:bg-slate-800">
-                    {!indoorImgFailed ? (
-                      <img
-                        src={indoorImage}
-                        alt="Sunlit winter living room with HEPA purifier and indoor plants"
-                        referrerPolicy="no-referrer"
-                        onError={() => setIndoorImgFailed(true)}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-slate-200 to-teal-100 dark:from-slate-800 dark:to-teal-950" />
-                    )}
-                  </div>
-                  <div className="md:col-span-7 p-6 flex flex-col justify-between gap-4">
-                    <div>
-                      <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                        Indoor Air Quality Hacks
-                      </h3>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                        Practical interventions calibrated to your home heating, cooking fuel, and
-                        filtration budget.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
-                      {(['All', 'Free', 'Budget', 'Moderate'] as const).map((tier) => (
-                        <button
-                          key={tier}
-                          type="button"
-                          onClick={() => setHackFilter(tier)}
-                          className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                            hackFilter === tier
-                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                          }`}
-                        >
-                          {tier}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="p-6 divide-y divide-slate-200 dark:divide-slate-800">
-                  {filteredHacks.length === 0 && (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No {hackFilter.toLowerCase()} hacks in today’s plan. Try another cost tier.
-                    </p>
-                  )}
-                  {filteredHacks.map((hack, idx) => (
-                    <div key={`${hack.title}-${idx}`} className="py-4 first:pt-0 last:pb-0">
-                      <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
-                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                          {hack.title}
-                        </h4>
-                        <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                          {hack.costTier} · {hack.difficulty} · {hack.estimatedPm25Drop}
-                        </span>
-                      </div>
-                      <ol className="list-decimal list-inside text-sm text-slate-700 dark:text-slate-300 space-y-1 mb-2">
-                        {hack.steps.map((step, sIdx) => (
-                          <li key={sIdx}>{step}</li>
-                        ))}
-                      </ol>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">
-                          Why it works:
-                        </span>{' '}
-                        {hack.scienceExplanation}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Sustainable Alternatives & Suggested Community Challenge */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6">
-                <div>
-                  <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white mb-1">
-                    Sustainable Lifestyle Alternatives
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
-                    Long-term swaps showing monthly household CO₂e reduction and street-level impact.
-                  </p>
-                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {plan.sustainableAlternatives.map((alt, idx) => (
-                      <div key={idx} className="py-3.5 first:pt-0 last:pb-0">
-                        <div className="flex flex-wrap items-baseline justify-between gap-2">
-                          <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                            {alt.currentHabit} → {alt.sustainableAlternative}
-                          </p>
-                          <span className="font-mono text-xs font-medium text-[var(--accent-primary)] tabular-nums">
-                            -{alt.monthlyCo2SavedKg} kg CO₂e / month
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
-                          {alt.communityImpact}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <Card aria-labelledby="routines-title">
+                <CardHeader>
                   <div>
-                    <p className="text-xs font-medium text-[var(--accent-primary)]">
-                      AI-Suggested Neighborhood Challenge · +{plan.suggestedChallenge.points} pts ·{' '}
-                      {plan.suggestedChallenge.co2SavedKg} kg CO₂e
-                    </p>
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">
-                      {plan.suggestedChallenge.title}
-                    </p>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-                      {plan.suggestedChallenge.description}
-                    </p>
+                    <CardTitle id="routines-title">Today’s routines</CardTitle>
+                    <CardDescription>Timed around the day’s pollution cycle.</CardDescription>
                   </div>
-                  <button
-                    type="button"
-                    disabled={addingChallenge || challengeAdded}
-                    onClick={handleAddSuggestedChallenge}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {challengeAdded ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-                    <span>{challengeAdded ? 'Added to Challenges' : 'Add to My Challenges'}</span>
-                  </button>
-                </div>
-              </div>
-            </>
+                </CardHeader>
+                <CardContent>
+                  <ol className="relative space-y-5 border-l border-slate-200 pl-5 dark:border-slate-700">
+                    {keyed(plan.dailyRoutines, (r) => `${r.timeWindow}|${r.title}`).map(({ key, item: r }) => (
+                      <li key={key} className="relative">
+                        <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-[var(--accent-primary)] dark:border-slate-900" aria-hidden="true" />
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{r.timeWindow}</p>
+                        <h3 className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-white">{r.title}</h3>
+                        <p className="mt-1 text-[13px] leading-5 text-slate-700 dark:text-slate-300">{r.action}</p>
+                        <p className="mt-1.5 text-xs leading-5 text-slate-500 dark:text-slate-400">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">Swap:</span> {r.lowEmissionSwap}
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {r.exposureReductionPct > 0 && <Badge tone="success">−{r.exposureReductionPct}% exposure</Badge>}
+                          {r.co2SavedKg > 0 && <Badge>{r.co2SavedKg} kg CO₂e</Badge>}
+                          {r.co2SavedKg > 0 && <span className="self-center text-xs text-slate-500 dark:text-slate-400">{describeCo2(r.co2SavedKg)}</span>}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                </CardContent>
+              </Card>
+
+              <Card aria-labelledby="hacks-title" className="overflow-hidden">
+                {!imgFailed && (
+                  <img src={indoorImage} alt="" aria-hidden="true" onError={() => setImgFailed(true)} className="h-36 w-full object-cover" loading="lazy" />
+                )}
+                <CardHeader className="flex-col sm:flex-row sm:items-center">
+                  <div>
+                    <CardTitle id="hacks-title">Indoor air fixes</CardTitle>
+                    <CardDescription>Matched to your heating, cooking and purifier.</CardDescription>
+                  </div>
+                  <SegmentedControl
+                    label="Cost"
+                    value={filter}
+                    onChange={setFilter}
+                    options={(['All', 'Free', 'Budget', 'Moderate'] as const).map((v) => ({ value: v, label: v }))}
+                  />
+                </CardHeader>
+                <CardContent>
+                  {hacks.length === 0 ? (
+                    <p className="text-[13px] text-slate-500 dark:text-slate-400">No {filter.toLowerCase()} fixes in today’s plan. Try another cost level.</p>
+                  ) : (
+                    <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {keyed(hacks, (h) => h.title).map(({ key, item: h }) => (
+                        <li key={key} className="py-4 first:pt-0 last:pb-0">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{h.title}</h3>
+                            <div className="flex gap-1.5">
+                              <Badge>{h.costTier}</Badge>
+                              <Badge tone="success">{h.estimatedPm25Drop}</Badge>
+                            </div>
+                          </div>
+                          <ol className="mt-2 list-decimal space-y-1 pl-5 text-[13px] leading-5 text-slate-700 dark:text-slate-300">
+                            {keyed(h.steps, (s) => s).map(({ key, item: s }) => (
+                              <li key={key}>{s}</li>
+                            ))}
+                          </ol>
+                          <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">{h.scienceExplanation}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card aria-labelledby="swaps-title">
+                <CardHeader>
+                  <div>
+                    <CardTitle id="swaps-title">Longer-term swaps</CardTitle>
+                    <CardDescription>Monthly savings and street-level benefit.</CardDescription>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {keyed(plan.sustainableAlternatives, (a) => `${a.currentHabit}|${a.sustainableAlternative}`).map(({ key, item: a }) => (
+                      <li key={key} className="flex flex-col gap-1 py-3 first:pt-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                        <div>
+                          <p className="text-sm font-medium text-slate-900 dark:text-white">
+                            {a.currentHabit} <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">→</span> {a.sustainableAlternative}
+                          </p>
+                          <p className="mt-0.5 text-[13px] leading-5 text-slate-500 dark:text-slate-400">{a.communityImpact}</p>
+                        </div>
+                        <span className="shrink-0 text-[13px] font-semibold tabular-nums text-[var(--accent-strong)]">−{a.monthlyCo2SavedKg} kg/mo</span>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <div className="mt-5 flex flex-col gap-4 rounded-xl bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between dark:bg-slate-800/60">
+                    <div className="flex gap-3">
+                      <Leaf className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+                      <div>
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">{plan.suggestedChallenge.title}</p>
+                        <p className="mt-0.5 text-[13px] leading-5 text-slate-600 dark:text-slate-400">{plan.suggestedChallenge.description}</p>
+                        <p className="mt-1 text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                          +{plan.suggestedChallenge.points} pts · {plan.suggestedChallenge.co2SavedKg} kg CO₂e
+                          {plan.suggestedChallenge.co2SavedKg > 0 && ` (${describeCo2(plan.suggestedChallenge.co2SavedKg)})`}
+                        </p>
+                      </div>
+                    </div>
+                    <Button size="sm" variant={challengeState === 'added' ? 'secondary' : 'primary'} onClick={addChallenge} disabled={challengeState !== 'idle'}>
+                      {challengeState === 'added' ? (
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : challengeState === 'adding' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {challengeState === 'added' ? 'Added' : 'Add challenge'}
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
           )}
         </div>
 
-        {/* Live Contextual AI Advisor Chat (Right 5 cols) */}
-        <div className="xl:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col h-[680px] sticky top-20">
-          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-            <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Private Air Quality Advisor
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Ask follow-up questions grounded in live {user.profile.city} telemetry.
-              </p>
-            </div>
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={handleClearChat}
-                className="p-2 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
-                title="Clear private chat history"
-                aria-label="Clear private chat history"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-5 space-y-4" aria-live="polite">
-            {messages.length === 0 ? (
-              <div className="space-y-4">
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Conversations are stored only in this browser and are never shared on the community
-                  leaderboard. Try a quick prompt below:
-                </p>
-                <div className="space-y-2">
-                  {QUICK_QUESTIONS.map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => handleSendChat(q)}
-                      disabled={chatLoading}
-                      className="w-full text-left px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg hover:border-[var(--accent-primary)] transition-colors"
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-                >
-                  <div
-                    className={`max-w-[90%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
-                      msg.role === 'user'
-                        ? 'bg-[var(--accent-primary)] text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
-                    }`}
-                  >
-                    {msg.content}
-                  </div>
-                  <span className="text-[11px] text-slate-400 font-mono tabular-nums mt-1 px-1">
-                    {msg.role === 'user' ? 'You' : 'BreatheWise AI'} ·{' '}
-                    {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-              ))
-            )}
-            {chatLoading && (
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Analyzing local particulates and household context...
-              </div>
-            )}
-            {offlineChatNotice && !chatLoading && (
-              <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                Built-in guidance: {offlineChatNotice}{' '}
-                <button type="button" onClick={onOpenKeys} className="underline font-semibold">
-                  Open API Keys
-                </button>
-              </p>
-            )}
-          </div>
-
-          {rememberedNotice && (
-            <div className="mx-5 mb-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-300">
-              {rememberedNotice}
-            </div>
-          )}
-
-          {chatError && (
-            <div className="mx-5 mb-2 p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-              {chatError}
-            </div>
-          )}
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendChat();
-            }}
-            className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2"
-          >
-            <input
-              type="text"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Ask about indoor filters, masks, routes..."
-              maxLength={1200}
-              className="flex-1 px-3.5 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)] focus:border-[var(--accent-primary)]"
+        <div className="xl:col-span-5">
+          <div className="xl:sticky xl:top-24">
+            <ChatPanel
+              title="Ask the advisor"
+              description={`Follow-up questions, answered with live ${user.profile.city} data.`}
+              prompts={QUICK_QUESTIONS}
+              placeholder="Ask about filters, masks, routes…"
+              onOpenKeys={onOpenKeys}
             />
-            <button
-              type="submit"
-              disabled={chatLoading || chatInput.trim().length < 2}
-              className="inline-flex items-center justify-center p-2.5 text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors"
-              aria-label="Send message"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
+          </div>
         </div>
       </div>
     </div>

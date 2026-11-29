@@ -29,6 +29,7 @@ It is a **local-first, static web app**:
 
 ### 4. AI Action Planner & Advisor Chat
 - Low-emission daily routines, indoor air hacks by cost tier, and sustainable swaps tailored to your household.
+- **Direct impact, in everyday units:** every routine and challenge shows its CO₂e saving as kilometres of petrol-car driving avoided and tree-days of absorption (`src/lib/impact.ts`, cited factors), next to the % personal exposure reduction.
 - Uses **your Gemini key** when added. Otherwise it uses the built-in advisor, and the UI always says which one answered and why.
 
 ### 5. Community Challenges & Leaderboard
@@ -69,6 +70,8 @@ It is a **local-first, static web app**:
 │   ├── types.ts                    # Shared TypeScript interfaces
 │   ├── lib/
 │   │   ├── api.ts                  # Local data layer (validated reads/writes, backups)
+│   │   ├── schemas.ts              # Zod schemas + defaults for everything stored
+│   │   ├── impact.ts               # CO₂e → km-not-driven / tree-day equivalents
 │   │   ├── storage.ts              # localStorage wrapper + bring-your-own-key settings
 │   │   ├── airQuality.ts           # Open-Meteo fetching, gap filling, trend aggregation
 │   │   ├── ai.ts                   # Gemini BYOK: model discovery, prompts, output sanitizing
@@ -92,6 +95,8 @@ It is a **local-first, static web app**:
 │   ├── _redirects                  # Netlify SPA routing
 │   └── favicon.svg
 ├── tests/                          # node:test suites (mocked Open-Meteo & Gemini, no network needed)
+│   └── e2e/                        # Playwright user journeys + axe-core audit on a Netlify-like server
+├── .github/workflows/ci.yml        # Lint, unit, build, audit, e2e on every push
 ├── netlify.toml                    # Netlify build settings
 └── package.json
 ```
@@ -110,11 +115,14 @@ npm run dev        # http://localhost:3000
 No `.env` file or keys are needed.
 
 ```bash
-npm run lint       # type-check
+npm run lint       # strict TypeScript + Biome lint (correctness, a11y, security rules)
 npm test           # unit & integration tests (offline, mocked APIs)
 npm run build      # production build to dist/
+npm run test:e2e   # after build: 15 browser journeys + axe WCAG 2.2 AA audit, light & dark
 npm run preview    # serve the production build locally
 ```
+
+The e2e suite serves `dist/` with the real `_headers` CSP and SPA fallback, mocks Open-Meteo and Gemini, fails on any console error, CSP violation, native dialog, failed request, horizontal overflow on a 375 px screen, or axe violation. Set `CHROMIUM_PATH` to use a preinstalled Chromium.
 
 ---
 
@@ -159,9 +167,21 @@ All keys are optional and entered by each user in the **API Keys** tab.
 
 - **No backend, no accounts, no tracking.** Data lives in the user's browser. Clearing site data, or using another browser or device, starts fresh unless a backup is restored.
 - **Validated storage:** stored data and imported backups are schema-checked, and corrupt entries are dropped instead of crashing the app.
+- **Prompt-injection hardening:** chat history and the user's message are fenced in delimited sections that user text cannot close, and the system instruction treats them as data.
+- **HSTS** and a strict CSP, `nosniff`, frame and referrer policies are sent by Netlify (`public/_headers`).
 - **Untrusted AI output** is sanitized and clamped before display or storage.
 - **CSP** blocks scripts from other origins and limits network access to Open-Meteo and Gemini, which reduces the impact of any injected script on stored keys.
 - **Trade-off:** because there are no shared accounts, the leaderboard ranks you against a built-in reference community rather than other real users.
+
+## Reliability & Accessibility
+
+- **Works in embedded previews:** confirmations use an in-app dialog, never `window.confirm`, which sandboxed iframes block silently.
+- **Errors are always visible:** every screen has loading, empty, error-with-retry and stale-data states. Each screen has its own error boundary, and unexpected async failures surface as a notification instead of failing silently.
+- **Safe storage:** data that can't be read is kept as a recovery copy (included in exports) instead of being overwritten.
+- **Deploy-safe:** after a new Netlify deploy, an open tab that requests an outdated code chunk reloads once to pick up the new version.
+- **Older browsers:** avoids APIs and syntax that break older Safari (`AbortSignal.timeout`, regex lookbehind), and a test guards against regressions.
+- **Accessibility:** keyboard-operable comboboxes, radio groups, switches and dialogs (focus trap and focus return), labelled form fields with inline errors, a skip link, live regions for status updates, and WCAG AA color contrast for every theme and accent (verified by the automated axe audit on all nine screens).
+- **Efficiency:** the heavy Gemini SDK and every screen are lazy-loaded; stored data is parsed and validated only when its content changes (cached on the raw string); charts skip animation work.
 
 ---
 

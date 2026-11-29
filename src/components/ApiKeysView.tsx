@@ -1,59 +1,89 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, CloudSun, ExternalLink, Eye, EyeOff, KeyRound, RefreshCw, ShieldCheck, Sparkles, Trash2, XCircle } from 'lucide-react';
+import type React from 'react';
+import { useEffect, useState } from 'react';
+import { CheckCircle2, CloudSun, ExternalLink, Eye, EyeOff, Loader2, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
 import { DEFAULT_GEMINI_MODEL, testGeminiKey } from '../lib/ai';
 import { testOpenMeteoConnection } from '../lib/airQuality';
+import { errorMessage } from '../lib/errors';
 import { getSettings, isStoragePersistent, saveSettings, subscribeSettings } from '../lib/storage';
+import { cn } from '../lib/cn';
+import { Button } from './ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
+import { Field, Input, Select, Switch } from './ui/field';
+import { Alert, Badge, PageHeader } from './ui/feedback';
+import { useToast } from './ui/toast';
 import type { AppSettings } from '../types';
 
 type Status = { kind: 'idle' | 'testing' | 'ok' | 'error'; message?: string };
-
-const inputClass =
-  'w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)] focus:border-[var(--accent-primary)]';
-
-function StatusLine({ status }: { status: Status }) {
-  if (status.kind === 'idle' || !status.message) return null;
-  const styles =
-    status.kind === 'ok'
-      ? 'text-emerald-700 dark:text-emerald-400'
-      : status.kind === 'error'
-      ? 'text-rose-700 dark:text-rose-400'
-      : 'text-slate-500 dark:text-slate-400';
-  const Icon = status.kind === 'ok' ? CheckCircle2 : status.kind === 'error' ? XCircle : RefreshCw;
-  return (
-    <p role="status" className={`flex items-start gap-1.5 text-xs ${styles}`}>
-      <Icon className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${status.kind === 'testing' ? 'animate-spin' : ''}`} />
-      <span>{status.message}</span>
-    </p>
-  );
-}
 
 function maskKey(key: string): string {
   return key.length <= 8 ? '••••' : `${key.slice(0, 4)}••••${key.slice(-4)}`;
 }
 
+function StatusLine({ status }: { status: Status }) {
+  if (status.kind === 'idle' || !status.message) return null;
+  const Icon = status.kind === 'ok' ? CheckCircle2 : status.kind === 'error' ? XCircle : Loader2;
+  return (
+    <p
+      role={status.kind === 'error' ? 'alert' : 'status'}
+      className={cn(
+        'flex items-start gap-1.5 text-[13px] leading-5',
+        status.kind === 'ok' ? 'text-emerald-700 dark:text-emerald-400' : status.kind === 'error' ? 'text-red-700 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'
+      )}
+    >
+      <Icon className={cn('mt-0.5 h-4 w-4 shrink-0', status.kind === 'testing' && 'animate-spin')} aria-hidden="true" />
+      {status.message}
+    </p>
+  );
+}
+
+interface SecretInputProps {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  /** Used in the show/hide button's accessible name. */
+  label: string;
+  'aria-describedby'?: string;
+  'aria-invalid'?: boolean;
+}
+
+function SecretInput({ value, onChange, placeholder, label, ...aria }: SecretInputProps) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <Input
+        {...aria}
+        type={visible ? 'text' : 'password'}
+        autoComplete="off"
+        spellCheck={false}
+        maxLength={200}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className="pr-11 font-mono"
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((v) => !v)}
+        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] dark:hover:bg-slate-800 dark:hover:text-slate-200"
+        aria-label={visible ? `Hide ${label}` : `Show ${label}`}
+        aria-pressed={visible}
+      >
+        {visible ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+      </button>
+    </div>
+  );
+}
+
 export function ApiKeysView() {
+  const toast = useToast();
   const [settings, setSettings] = useState<AppSettings>(getSettings());
   const [geminiDraft, setGeminiDraft] = useState(settings.geminiApiKey);
   const [meteoDraft, setMeteoDraft] = useState(settings.openMeteoApiKey);
-  const [showGemini, setShowGemini] = useState(false);
-  const [showMeteo, setShowMeteo] = useState(false);
-  const [models, setModels] = useState<string[]>([]);
-  const [geminiStatus, setGeminiStatus] = useState<Status>({ kind: 'idle' });
-  const [meteoStatus, setMeteoStatus] = useState<Status>({ kind: 'idle' });
+  const [models, setModels] = useState<string[]>(settings.geminiModel ? [settings.geminiModel] : []);
+  const [gemini, setGemini] = useState<Status>({ kind: 'idle' });
+  const [meteo, setMeteo] = useState<Status>({ kind: 'idle' });
   const persistent = isStoragePersistent();
-  const [saveError, setSaveError] = useState<string | null>(null);
-
-  /** saveSettings can throw when browser storage is full; surface that instead of crashing. */
-  const safeSave = (patch: Partial<AppSettings>): boolean => {
-    try {
-      saveSettings(patch);
-      setSaveError(null);
-      return true;
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Could not save settings.');
-      return false;
-    }
-  };
 
   useEffect(
     () =>
@@ -65,304 +95,229 @@ export function ApiKeysView() {
     []
   );
 
-  // Check the live weather feed once on open so users can see it works without any key
+  // Show the live weather feed working without any key as soon as the page opens
   useEffect(() => {
     let active = true;
-    setMeteoStatus({ kind: 'testing', message: 'Checking live weather & air quality feed...' });
+    setMeteo({ kind: 'testing', message: 'Checking the live weather feed…' });
     testOpenMeteoConnection(getSettings().openMeteoApiKey).then((r) => {
-      if (active) setMeteoStatus({ kind: r.ok ? 'ok' : 'error', message: r.message });
+      if (active) setMeteo({ kind: r.ok ? 'ok' : 'error', message: r.message });
     });
     return () => {
       active = false;
     };
   }, []);
 
-  const handleSaveGemini = async (e: React.FormEvent) => {
+  const save = (patch: Partial<AppSettings>): boolean => {
+    try {
+      saveSettings(patch);
+      return true;
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not save settings.'));
+      return false;
+    }
+  };
+
+  const testAndSaveGemini = async (e: React.FormEvent) => {
     e.preventDefault();
     const key = geminiDraft.trim();
     if (!key) {
-      setGeminiStatus({ kind: 'error', message: 'Paste your Gemini API key first.' });
+      setGemini({ kind: 'error', message: 'Paste your Gemini API key first.' });
       return;
     }
-    setGeminiStatus({ kind: 'testing', message: 'Verifying key with Google and finding available models...' });
+    setGemini({ kind: 'testing', message: 'Checking the key with Google and finding available models…' });
     const result = await testGeminiKey(key, settings.geminiModel);
     if (!result.ok) {
-      setGeminiStatus({ kind: 'error', message: result.error });
+      setGemini({ kind: 'error', message: result.error });
       return;
     }
     setModels(result.models);
-    if (safeSave({ geminiApiKey: key, geminiModel: result.model })) {
-      setGeminiStatus({ kind: 'ok', message: `Key verified. GenAI answers will use ${result.model}.` });
+    if (save({ geminiApiKey: key, geminiModel: result.model })) {
+      setGemini({ kind: 'ok', message: `Key verified. Answers will use ${result.model}.` });
+      toast.success('Gemini key saved.');
     } else {
-      setGeminiStatus({ kind: 'idle' });
+      setGemini({ kind: 'idle' });
     }
   };
 
-  const handleRemoveGemini = () => {
-    if (!safeSave({ geminiApiKey: '', geminiModel: '' })) return;
+  const removeGemini = () => {
+    if (!save({ geminiApiKey: '', geminiModel: '' })) return;
     setModels([]);
-    setGeminiDraft('');
-    setGeminiStatus({ kind: 'ok', message: 'Gemini key removed. Built-in guidance will be used.' });
+    setGemini({ kind: 'idle' });
+    toast.success('Gemini key removed. Built-in guidance will be used.');
   };
 
-  const handleSaveMeteo = async (e: React.FormEvent) => {
+  const testAndSaveMeteo = async (e: React.FormEvent) => {
     e.preventDefault();
     const key = meteoDraft.trim();
-    setMeteoStatus({ kind: 'testing', message: 'Testing Open-Meteo connection...' });
+    setMeteo({ kind: 'testing', message: 'Testing the Open-Meteo connection…' });
     const r = await testOpenMeteoConnection(key);
     if (!r.ok) {
-      setMeteoStatus({ kind: 'error', message: r.message });
+      setMeteo({ kind: 'error', message: r.message });
       return;
     }
-    if (safeSave({ openMeteoApiKey: key })) setMeteoStatus({ kind: 'ok', message: r.message });
-    else setMeteoStatus({ kind: 'idle' });
+    if (key !== settings.openMeteoApiKey && !save({ openMeteoApiKey: key })) {
+      setMeteo({ kind: 'idle' });
+      return;
+    }
+    setMeteo({ kind: 'ok', message: r.message });
   };
 
-  const handleRemoveMeteo = async () => {
-    if (!safeSave({ openMeteoApiKey: '' })) return;
-    setMeteoDraft('');
-    setMeteoStatus({ kind: 'testing', message: 'Switching back to the free tier...' });
+  const switchToFreeTier = async () => {
+    if (!save({ openMeteoApiKey: '' })) return;
+    setMeteo({ kind: 'testing', message: 'Switching to the free tier…' });
     const r = await testOpenMeteoConnection('');
-    setMeteoStatus({ kind: r.ok ? 'ok' : 'error', message: r.message });
+    setMeteo({ kind: r.ok ? 'ok' : 'error', message: r.message });
   };
+
+  const geminiDirty = geminiDraft.trim() !== settings.geminiApiKey;
 
   return (
     <div className="space-y-6">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-        <div className="flex items-center gap-2 text-xs font-medium text-[var(--accent-primary)] mb-1">
-          <KeyRound className="w-4 h-4" />
-          <span>Bring Your Own Key · Stored Only in This Browser</span>
-        </div>
-        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">API Keys &amp; Data Sources</h2>
-        <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-3xl leading-relaxed">
-          BreatheWise works without any keys: live weather and air quality come from Open-Meteo’s free tier, and the
-          advisor uses built-in guidance. Add your own Gemini key to get GenAI-written plans, chat answers and health
-          forecasts. Keys are sent directly from your browser to the provider, never to a BreatheWise server.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="Settings"
+        title="API keys"
+        description="BreatheWise works without any keys. Add your own Gemini key for AI-written answers. Keys stay in this browser and go only to the provider."
+      />
 
-      {saveError && (
-        <div role="alert" className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
-          {saveError}
-        </div>
+      {!persistent && (
+        <Alert tone="warning" title="Keys will last for this tab only">
+          This browser is blocking site storage, so saved keys are forgotten when the tab closes.
+        </Alert>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
-        {/* Gemini */}
-        <form onSubmit={handleSaveGemini} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <div className="flex items-start justify-between gap-3">
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <Card aria-labelledby="gemini-title">
+          <CardHeader>
             <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
-                Google Gemini (GenAI)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Optional. Powers AI plans, chat and health forecasts.</p>
+              <CardTitle id="gemini-title" className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                Google Gemini
+              </CardTitle>
+              <CardDescription>Optional. Powers AI plans, chat and health forecasts.</CardDescription>
             </div>
-            <span
-              className={`text-xs font-semibold whitespace-nowrap ${
-                settings.geminiApiKey ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {settings.geminiApiKey ? `Active · ${maskKey(settings.geminiApiKey)}` : 'Not set · built-in guidance'}
-            </span>
-          </div>
-
-          <div>
-            <label htmlFor="gemini-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              Gemini API key
-            </label>
-            <div className="relative">
-              <input
-                id="gemini-key"
-                type={showGemini ? 'text' : 'password'}
-                autoComplete="off"
-                spellCheck={false}
-                maxLength={200}
-                value={geminiDraft}
-                onChange={(e) => setGeminiDraft(e.target.value)}
-                placeholder="AIza..."
-                className={`${inputClass} pr-10`}
-              />
-              <button
-                type="button"
-                onClick={() => setShowGemini((v) => !v)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                aria-label={showGemini ? 'Hide Gemini key' : 'Show Gemini key'}
+            <Badge tone={settings.geminiApiKey ? 'success' : 'neutral'}>{settings.geminiApiKey ? `Active · ${maskKey(settings.geminiApiKey)}` : 'Not set'}</Badge>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={testAndSaveGemini} className="space-y-4" noValidate>
+              <Field
+                label="API key"
+                hint={
+                  <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium text-[var(--accent-strong)] hover:underline">
+                    Get a free key in Google AI Studio <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    <span className="sr-only">(opens in a new tab)</span>
+                  </a>
+                }
               >
-                {showGemini ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline mt-1.5"
-            >
-              Get a free key in Google AI Studio <ExternalLink className="w-3 h-3" />
-            </a>
-          </div>
+                {(p) => (
+                  <SecretInput
+                    {...p}
+                    label="Gemini key"
+                    value={geminiDraft}
+                    onChange={(v) => {
+                      setGeminiDraft(v);
+                      if (gemini.kind !== 'testing') setGemini({ kind: 'idle' });
+                    }}
+                    placeholder="AIza…"
+                  />
+                )}
+              </Field>
 
-          {(models.length > 0 || settings.geminiModel) && (
-            <div>
-              <label htmlFor="gemini-model" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Model
-              </label>
-              {models.length > 0 ? (
-                <select
-                  id="gemini-model"
-                  value={settings.geminiModel}
-                  onChange={(e) => {
-                    if (safeSave({ geminiModel: e.target.value })) {
-                      setGeminiStatus({ kind: 'ok', message: `GenAI answers will use ${e.target.value}.` });
-                    }
-                  }}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
-                >
-                  {models.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <p className="text-xs font-mono text-slate-700 dark:text-slate-300">
-                  {settings.geminiModel || DEFAULT_GEMINI_MODEL}{' '}
-                  <span className="font-sans text-slate-500">(click “Test &amp; Save” to list other models)</span>
-                </p>
+              {settings.geminiApiKey && models.length > 0 && (
+                <Field label="Model" hint={models.length === 1 ? 'Click “Test & save” to list every model this key can use.' : undefined}>
+                  {(p) => (
+                    <Select
+                      {...p}
+                      value={settings.geminiModel || DEFAULT_GEMINI_MODEL}
+                      onChange={(e) => {
+                        if (save({ geminiModel: e.target.value })) setGemini({ kind: 'ok', message: `Answers will use ${e.target.value}.` });
+                      }}
+                    >
+                      {models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                </Field>
               )}
-            </div>
-          )}
 
-          <StatusLine status={geminiStatus} />
+              <StatusLine status={gemini} />
 
-          <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <button
-              type="submit"
-              disabled={geminiStatus.kind === 'testing'}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{geminiStatus.kind === 'testing' ? 'Testing...' : 'Test & Save Key'}</span>
-            </button>
-            {settings.geminiApiKey && (
-              <button
-                type="button"
-                onClick={handleRemoveGemini}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Remove Key</span>
-              </button>
-            )}
-          </div>
-        </form>
+              <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+                <Button type="submit" variant="primary" disabled={gemini.kind === 'testing' || (!geminiDirty && Boolean(settings.geminiApiKey) && gemini.kind === 'ok')}>
+                  {gemini.kind === 'testing' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                  Test &amp; save
+                </Button>
+                {settings.geminiApiKey && (
+                  <Button variant="ghost" onClick={removeGemini} disabled={gemini.kind === 'testing'}>
+                    Remove key
+                  </Button>
+                )}
+              </div>
+            </form>
+          </CardContent>
+        </Card>
 
-        {/* Open-Meteo */}
-        <form onSubmit={handleSaveMeteo} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <div className="flex items-start justify-between gap-3">
+        <Card aria-labelledby="meteo-title">
+          <CardHeader>
             <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                <CloudSun className="w-4 h-4 text-[var(--accent-primary)]" />
-                Live Weather &amp; Air Quality (Open-Meteo)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Works with no key on the free, non-commercial tier.
-              </p>
+              <CardTitle id="meteo-title" className="flex items-center gap-2">
+                <CloudSun className="h-4 w-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                Live weather &amp; air quality
+              </CardTitle>
+              <CardDescription>From Open-Meteo. No key needed for personal use.</CardDescription>
             </div>
-            <span
-              className={`text-xs font-semibold whitespace-nowrap ${
-                settings.openMeteoApiKey ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {settings.openMeteoApiKey ? `Commercial · ${maskKey(settings.openMeteoApiKey)}` : 'Free tier'}
-            </span>
-          </div>
-
-          <StatusLine status={meteoStatus} />
-
-          <div>
-            <label htmlFor="meteo-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              Open-Meteo API key <span className="font-normal text-slate-400">(optional, for commercial use or higher limits)</span>
-            </label>
-            <div className="relative">
-              <input
-                id="meteo-key"
-                type={showMeteo ? 'text' : 'password'}
-                autoComplete="off"
-                spellCheck={false}
-                maxLength={200}
-                value={meteoDraft}
-                onChange={(e) => setMeteoDraft(e.target.value)}
-                placeholder="Leave empty to use the free tier"
-                className={`${inputClass} pr-10`}
-              />
-              <button
-                type="button"
-                onClick={() => setShowMeteo((v) => !v)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                aria-label={showMeteo ? 'Hide Open-Meteo key' : 'Show Open-Meteo key'}
+            <Badge tone={settings.openMeteoApiKey ? 'success' : 'neutral'}>{settings.openMeteoApiKey ? 'Commercial key' : 'Free tier'}</Badge>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={testAndSaveMeteo} className="space-y-4" noValidate>
+              <StatusLine status={meteo} />
+              <Field
+                label="Open-Meteo API key"
+                optional
+                hint={
+                  <>
+                    Only for commercial use or higher limits.{' '}
+                    <a href="https://open-meteo.com/en/pricing" target="_blank" rel="noopener noreferrer" className="font-medium text-[var(--accent-strong)] hover:underline">
+                      Plans
+                      <span className="sr-only"> (opens in a new tab)</span>
+                    </a>
+                  </>
+                }
               >
-                {showMeteo ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            <a
-              href="https://open-meteo.com/en/pricing"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline mt-1.5"
-            >
-              About Open-Meteo plans <ExternalLink className="w-3 h-3" />
-            </a>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <button
-              type="submit"
-              disabled={meteoStatus.kind === 'testing'}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-950 rounded-lg hover:bg-slate-800 dark:hover:bg-white disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${meteoStatus.kind === 'testing' ? 'animate-spin' : ''}`} />
-              <span>{meteoDraft.trim() ? 'Test & Save Key' : 'Test Connection'}</span>
-            </button>
-            {settings.openMeteoApiKey && (
-              <button
-                type="button"
-                onClick={handleRemoveMeteo}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Use Free Tier</span>
-              </button>
-            )}
-          </div>
-        </form>
+                {(p) => <SecretInput {...p} label="Open-Meteo key" value={meteoDraft} onChange={setMeteoDraft} placeholder="Leave empty for the free tier" />}
+              </Field>
+              <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+                <Button type="submit" disabled={meteo.kind === 'testing'}>
+                  {meteo.kind === 'testing' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                  {meteoDraft.trim() ? 'Test & save' : 'Test connection'}
+                </Button>
+                {settings.openMeteoApiKey && (
+                  <Button variant="ghost" onClick={switchToFreeTier} disabled={meteo.kind === 'testing'}>
+                    Use free tier
+                  </Button>
+                )}
+              </div>
+            </form>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* Key storage */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
-        <label className="flex items-start justify-between gap-4 cursor-pointer">
-          <div>
-            <p className="text-sm font-medium text-slate-900 dark:text-white">Remember keys on this device</p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              On: keys are saved in this browser’s local storage. Off: keys are kept only until you close this tab.
-              {!persistent && ' (This browser is blocking storage, so keys last for this tab only.)'}
-            </p>
-          </div>
-          <input
-            type="checkbox"
+      <Card>
+        <CardContent className="pt-1 sm:pt-1">
+          <Switch
+            label="Remember keys on this device"
+            description="On: saved in this browser. Off: forgotten when you close this tab."
             checked={settings.rememberKeys}
-            onChange={(e) => safeSave({ rememberKeys: e.target.checked })}
-            className="mt-1 h-4 w-4 rounded border-slate-300 text-[var(--accent-primary)] focus:ring-[var(--accent-ring)]"
+            onChange={(v) => save({ rememberKeys: v })}
           />
-        </label>
-        <p className="flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400 pt-3 border-t border-slate-100 dark:border-slate-800">
-          <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-          <span>
-            Keys are never included in data exports. Use a key restricted to the Generative Language API, and avoid
-            saving keys on shared computers.
-          </span>
-        </p>
-      </div>
+          <p className="flex items-start gap-2 border-t border-slate-100 pt-3 text-[13px] leading-5 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+            Keys are never included in backups. Restrict your Gemini key to the Generative Language API, and avoid saving keys on shared computers.
+          </p>
+        </CardContent>
+      </Card>
     </div>
   );
 }
