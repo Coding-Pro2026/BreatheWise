@@ -3,7 +3,8 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+// DATA_DIR can be overridden (e.g. to a mounted persistent volume or an isolated test directory)
+export const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -13,6 +14,11 @@ const DB_PATH = path.join(DATA_DIR, 'breathewise.sqlite');
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+db.pragma('busy_timeout = 5000');
+
+const DEMO_ACCOUNT_TTL_MS = 1000 * 60 * 60 * 24 * 7; // sandbox users expire alongside their 7-day session
+const MAX_PLANS_PER_USER = 10;
+const MAX_ADVICE_PER_USER = 10;
 
 export function initDatabase(): void {
   db.exec(`
@@ -196,10 +202,52 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_messages(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_fitness_user ON fitness_activities(user_id, recorded_at);
     CREATE INDEX IF NOT EXISTS idx_health_mem_user ON user_health_memories(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_fitness_external ON fitness_activities(user_id, external_id);
+    CREATE INDEX IF NOT EXISTS idx_ai_plans_user ON ai_plans(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_health_advice_user ON health_advice_cache(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_challenges_owner ON challenges(created_by_user_id);
   `);
 
   seedChallenges();
   seedCommunityPeers();
+  cleanupStaleData();
+}
+
+/**
+ * Housekeeping: removes expired sessions/OAuth artifacts, abandoned sandbox accounts,
+ * and old cached AI generations so the database does not grow without bound.
+ */
+export function cleanupStaleData(now = Date.now()): void {
+  const tx = db.transaction(() => {
+    db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now);
+    db.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(now);
+    db.prepare('DELETE FROM oauth_exchange_codes WHERE expires_at < ?').run(now);
+
+    // Sandbox (demo) users are throwaway: drop them once no live session remains and they are past the TTL
+    const cutoffIso = new Date(now - DEMO_ACCOUNT_TTL_MS).toISOString().replace('T', ' ').slice(0, 19);
+    db.prepare(`
+      DELETE FROM users
+      WHERE is_demo = 1
+        AND created_at < ?
+        AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id)
+    `).run(cutoffIso);
+
+    db.prepare(`
+      DELETE FROM ai_plans WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn FROM ai_plans
+        ) WHERE rn > ?
+      )
+    `).run(MAX_PLANS_PER_USER);
+    db.prepare(`
+      DELETE FROM health_advice_cache WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn FROM health_advice_cache
+        ) WHERE rn > ?
+      )
+    `).run(MAX_ADVICE_PER_USER);
+  });
+  tx();
 }
 
 function seedChallenges(): void {

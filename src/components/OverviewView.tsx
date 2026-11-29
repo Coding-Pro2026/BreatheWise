@@ -19,7 +19,7 @@ import {
   Thermometer,
   Wind,
 } from 'lucide-react';
-import { api, formatTemp, getRiskStyle } from '../lib/api';
+import { api, formatSpeed, formatTemp, getRiskStyle } from '../lib/api';
 import type { AirQualityData, CitySearchResult, UserAccount } from '../types';
 
 interface OverviewViewProps {
@@ -59,6 +59,7 @@ export function OverviewView({
   const [chartMetric, setChartMetric] = useState<'pm25' | 'aqi'>('pm25');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [savingCity, setSavingCity] = useState(false);
+  const [cityError, setCityError] = useState<string | null>(null);
 
   const isCompact = user.preferences.density === 'compact';
   const padClass = isCompact ? 'p-4' : 'p-6';
@@ -70,27 +71,35 @@ export function OverviewView({
       return;
     }
 
+    let cancelled = false;
     const timer = setTimeout(async () => {
       setSearching(true);
       try {
         const { cities } = await api.searchCities(trimmed);
-        setSearchResults(cities);
+        if (!cancelled) setSearchResults(cities);
       } catch {
-        setSearchResults([]);
+        if (!cancelled) setSearchResults([]);
       } finally {
-        setSearching(false);
+        if (!cancelled) setSearching(false);
       }
     }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query]);
 
   const handleCityPick = async (city: CitySearchResult) => {
+    if (savingCity) return;
     setShowDropdown(false);
     setQuery('');
+    setCityError(null);
     setSavingCity(true);
     try {
       await onSelectCity(city);
+    } catch (err) {
+      setCityError(err instanceof Error ? err.message : 'Unable to switch city right now.');
     } finally {
       setSavingCity(false);
     }
@@ -111,8 +120,17 @@ export function OverviewView({
         <div className="relative flex-1 max-w-md">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
-            type="text"
+            type="search"
             value={query}
+            maxLength={80}
+            aria-label="Search for a city"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setShowDropdown(false);
+              if (e.key === 'Enter' && searchResults.length > 0) {
+                e.preventDefault();
+                handleCityPick(searchResults[0]);
+              }
+            }}
             onFocus={() => setShowDropdown(true)}
             onBlur={() => setTimeout(() => setShowDropdown(false), 180)}
             onChange={(e) => {
@@ -182,6 +200,12 @@ export function OverviewView({
           })}
         </div>
       </div>
+
+      {cityError && (
+        <div role="alert" className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+          {cityError}
+        </div>
+      )}
 
       {/* Main Hero Atmospheric Split */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -260,7 +284,7 @@ export function OverviewView({
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Wind className="w-4 h-4 text-slate-400" />
-                      <span>{airQuality.current.windSpeedKmh} km/h</span>
+                      <span>{formatSpeed(airQuality.current.windSpeedKmh, user.preferences.distanceUnit)}</span>
                     </div>
                   </div>
                 </div>

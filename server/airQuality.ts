@@ -6,7 +6,14 @@ import type {
   HourlyAirPoint,
 } from '../src/types.ts';
 
+const AQ_CACHE_TTL_MS = 5 * 60 * 1000;
+const AQ_CACHE_MAX_ENTRIES = 500;
 const AQ_CACHE = new Map<string, { expiresAt: number; data: AirQualityData }>();
+const AQ_IN_FLIGHT = new Map<string, Promise<AirQualityData>>();
+
+const GEO_CACHE_TTL_MS = 60 * 60 * 1000;
+const GEO_CACHE_MAX_ENTRIES = 500;
+const GEO_CACHE = new Map<string, { expiresAt: number; results: CitySearchResult[] }>();
 
 export const WINTER_SMOG_PRESETS: CitySearchResult[] = [
   { name: 'New Delhi', admin1: 'Delhi', country: 'India', latitude: 28.6139, longitude: 77.209 },
@@ -30,15 +37,63 @@ export function classifyUsAqi(aqi: number): AirQualityData['riskLevel'] {
 
 function formatShortDay(isoDate: string): string {
   const parts = isoDate.split('-').map(Number);
-  if (parts.length !== 3) return isoDate;
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return isoDate;
   const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function round1(v: number): number {
+  return Number(v.toFixed(1));
+}
+
+/**
+ * Converts an hourly series with gaps (null) into a dense series by carrying the
+ * last known reading forward (and the first known reading backward). Missing data is
+ * therefore never mistaken for perfectly clean (0 µg/m³) air.
+ */
+function fillGaps(values: Array<number | null | undefined> | undefined, length: number, fallback: number): number[] {
+  const out = new Array<number>(length);
+  let firstKnown: number | null = null;
+  for (let i = 0; i < length; i++) {
+    const v = values?.[i];
+    if (isFiniteNumber(v)) {
+      firstKnown = v;
+      break;
+    }
+  }
+  let last = firstKnown ?? fallback;
+  for (let i = 0; i < length; i++) {
+    const v = values?.[i];
+    if (isFiniteNumber(v)) last = v;
+    out[i] = last;
+  }
+  return out;
+}
+
 export async function searchCities(query: string): Promise<CitySearchResult[]> {
-  const cleaned = query.trim();
+  const cleaned = query.trim().slice(0, 80);
   if (cleaned.length < 2) {
     return WINTER_SMOG_PRESETS;
+  }
+
+  const cacheKey = cleaned.toLowerCase();
+  const cached = GEO_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.results;
   }
 
   const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
@@ -58,21 +113,51 @@ export async function searchCities(query: string): Promise<CitySearchResult[]> {
 
   const payload = (await response.json()) as {
     results?: Array<{
-      name: string;
+      name?: string;
       admin1?: string;
       country?: string;
-      latitude: number;
-      longitude: number;
+      latitude?: number;
+      longitude?: number;
     }>;
   };
 
-  return (payload.results || []).map((r) => ({
-    name: r.name,
-    admin1: r.admin1,
-    country: r.country || '',
-    latitude: r.latitude,
-    longitude: r.longitude,
-  }));
+  const results: CitySearchResult[] = (payload.results || [])
+    .filter(
+      (r) =>
+        typeof r.name === 'string' &&
+        r.name.trim().length > 0 &&
+        isFiniteNumber(r.latitude) &&
+        isFiniteNumber(r.longitude) &&
+        Math.abs(r.latitude) <= 90 &&
+        Math.abs(r.longitude) <= 180
+    )
+    .map((r) => ({
+      name: String(r.name).slice(0, 80),
+      admin1: r.admin1 ? String(r.admin1).slice(0, 80) : undefined,
+      country: (r.country || '').slice(0, 80),
+      latitude: r.latitude as number,
+      longitude: r.longitude as number,
+    }));
+
+  setBounded(GEO_CACHE, cacheKey, { expiresAt: Date.now() + GEO_CACHE_TTL_MS, results }, GEO_CACHE_MAX_ENTRIES);
+  return results;
+}
+
+/**
+ * Best-effort geocode of a free-text city name: preset match first, then Open-Meteo.
+ * Returns null if nothing could be resolved (callers should keep their defaults).
+ */
+export async function geocodeCity(name: string): Promise<CitySearchResult | null> {
+  const cleaned = name.trim();
+  if (cleaned.length < 2) return null;
+  const preset = WINTER_SMOG_PRESETS.find((c) => c.name.toLowerCase() === cleaned.toLowerCase());
+  if (preset) return preset;
+  try {
+    const results = await searchCities(cleaned);
+    return results[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchAirQuality(
@@ -81,14 +166,45 @@ export async function fetchAirQuality(
   city: string,
   country = ''
 ): Promise<AirQualityData> {
+  if (!isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
+    throw new Error('Invalid coordinates for air quality lookup.');
+  }
   const latFixed = Number(latitude.toFixed(3));
   const lonFixed = Number(longitude.toFixed(3));
-  const cacheKey = `v2:${latFixed},${lonFixed}`;
+  const cacheKey = `v3:${latFixed},${lonFixed}`;
+  const relabel = (data: AirQualityData): AirQualityData => ({
+    ...data,
+    city: city || data.city,
+    country: country || data.country,
+  });
+
   const cached = AQ_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return { ...cached.data, city: city || cached.data.city };
+    return relabel(cached.data);
   }
 
+  // Coalesce concurrent lookups for the same coordinates into a single upstream request pair
+  let pending = AQ_IN_FLIGHT.get(cacheKey);
+  if (!pending) {
+    pending = loadAirQuality(latFixed, lonFixed, city, country)
+      .then((data) => {
+        setBounded(AQ_CACHE, cacheKey, { expiresAt: Date.now() + AQ_CACHE_TTL_MS, data }, AQ_CACHE_MAX_ENTRIES);
+        return data;
+      })
+      .finally(() => {
+        AQ_IN_FLIGHT.delete(cacheKey);
+      });
+    AQ_IN_FLIGHT.set(cacheKey, pending);
+  }
+  return relabel(await pending);
+}
+
+async function loadAirQuality(
+  latFixed: number,
+  lonFixed: number,
+  city: string,
+  country: string
+): Promise<AirQualityData> {
   const aqUrl = new URL('https://air-quality-api.open-meteo.com/v1/air-quality');
   aqUrl.searchParams.set('latitude', String(latFixed));
   aqUrl.searchParams.set('longitude', String(lonFixed));
@@ -96,10 +212,7 @@ export async function fetchAirQuality(
     'current',
     'us_aqi,european_aqi,pm2_5,pm10,nitrogen_dioxide,sulphur_dioxide,ozone,carbon_monoxide'
   );
-  aqUrl.searchParams.set(
-    'hourly',
-    'pm2_5,pm10,us_aqi,european_aqi,nitrogen_dioxide,sulphur_dioxide,ozone'
-  );
+  aqUrl.searchParams.set('hourly', 'pm2_5,pm10,us_aqi,european_aqi,nitrogen_dioxide,sulphur_dioxide,ozone');
   aqUrl.searchParams.set('past_days', '5');
   aqUrl.searchParams.set('forecast_days', '2');
   aqUrl.searchParams.set('timezone', 'auto');
@@ -113,9 +226,13 @@ export async function fetchAirQuality(
   weatherUrl.searchParams.set('forecast_days', '2');
   weatherUrl.searchParams.set('timezone', 'auto');
 
-  const [aqRes, weatherRes] = await Promise.all([
+  // Weather is supplementary: a weather outage must not take down the air quality feed
+  const [aqRes, weatherSettled] = await Promise.all([
     fetch(aqUrl.toString(), { signal: AbortSignal.timeout(9000) }),
-    fetch(weatherUrl.toString(), { signal: AbortSignal.timeout(9000) }),
+    fetch(weatherUrl.toString(), { signal: AbortSignal.timeout(9000) }).then(
+      (r) => ({ ok: true as const, res: r }),
+      () => ({ ok: false as const, res: null })
+    ),
   ]);
 
   if (!aqRes.ok) {
@@ -125,24 +242,24 @@ export async function fetchAirQuality(
   const aqJson = (await aqRes.json()) as {
     current?: {
       time?: string;
-      us_aqi?: number;
-      european_aqi?: number;
-      pm2_5?: number;
-      pm10?: number;
-      nitrogen_dioxide?: number;
-      sulphur_dioxide?: number;
-      ozone?: number;
-      carbon_monoxide?: number;
+      us_aqi?: number | null;
+      european_aqi?: number | null;
+      pm2_5?: number | null;
+      pm10?: number | null;
+      nitrogen_dioxide?: number | null;
+      sulphur_dioxide?: number | null;
+      ozone?: number | null;
+      carbon_monoxide?: number | null;
     };
     hourly?: {
-      time: string[];
-      pm2_5: Array<number | null>;
-      pm10: Array<number | null>;
-      us_aqi: Array<number | null>;
-      european_aqi: Array<number | null>;
-      nitrogen_dioxide: Array<number | null>;
+      time?: string[];
+      pm2_5?: Array<number | null>;
+      pm10?: Array<number | null>;
+      us_aqi?: Array<number | null>;
+      european_aqi?: Array<number | null>;
+      nitrogen_dioxide?: Array<number | null>;
       sulphur_dioxide?: Array<number | null>;
-      ozone: Array<number | null>;
+      ozone?: Array<number | null>;
     };
   };
 
@@ -151,59 +268,75 @@ export async function fetchAirQuality(
   let windSpeedKmh = 9;
   const windByTime = new Map<string, number>();
 
-  if (weatherRes.ok) {
-    const wJson = (await weatherRes.json()) as {
-      current?: {
-        temperature_2m?: number;
-        relative_humidity_2m?: number;
-        wind_speed_10m?: number;
+  if (weatherSettled.ok && weatherSettled.res?.ok) {
+    try {
+      const wJson = (await weatherSettled.res.json()) as {
+        current?: {
+          temperature_2m?: number | null;
+          relative_humidity_2m?: number | null;
+          wind_speed_10m?: number | null;
+        };
+        hourly?: {
+          time?: string[];
+          wind_speed_10m?: Array<number | null>;
+        };
       };
-      hourly?: {
-        time: string[];
-        wind_speed_10m: Array<number | null>;
-      };
-    };
-    temperatureC = Number((wJson.current?.temperature_2m ?? 11).toFixed(1));
-    humidityPct = Math.round(wJson.current?.relative_humidity_2m ?? 58);
-    windSpeedKmh = Number((wJson.current?.wind_speed_10m ?? 9).toFixed(1));
+      if (isFiniteNumber(wJson.current?.temperature_2m)) temperatureC = round1(wJson.current.temperature_2m);
+      if (isFiniteNumber(wJson.current?.relative_humidity_2m)) humidityPct = Math.round(wJson.current.relative_humidity_2m);
+      if (isFiniteNumber(wJson.current?.wind_speed_10m)) windSpeedKmh = round1(wJson.current.wind_speed_10m);
 
-    const wTimes = wJson.hourly?.time || [];
-    for (let i = 0; i < wTimes.length; i++) {
-      const val = wJson.hourly?.wind_speed_10m?.[i];
-      if (typeof val === 'number') {
-        windByTime.set(wTimes[i], Number(val.toFixed(1)));
+      const wTimes = wJson.hourly?.time || [];
+      for (let i = 0; i < wTimes.length; i++) {
+        const val = wJson.hourly?.wind_speed_10m?.[i];
+        if (isFiniteNumber(val)) {
+          windByTime.set(wTimes[i], round1(val));
+        }
       }
+    } catch {
+      // Malformed weather payload: keep climatological defaults
     }
   }
 
-  const hourlyTimes = aqJson.hourly?.time || [];
-  const currentLocalPrefix = (aqJson.current?.time || new Date().toISOString()).slice(0, 13);
-  let nowIdx = hourlyTimes.findIndex((t) => t.slice(0, 13) >= currentLocalPrefix);
-  if (nowIdx < 0) nowIdx = Math.max(0, hourlyTimes.length - 24);
+  const hourlyTimes = (aqJson.hourly?.time || []).filter((t): t is string => typeof t === 'string');
+  const n = hourlyTimes.length;
+  const cur = aqJson.current || {};
+
+  const pm25Series = fillGaps(aqJson.hourly?.pm2_5, n, isFiniteNumber(cur.pm2_5) ? cur.pm2_5 : 15);
+  const pm10Series = fillGaps(aqJson.hourly?.pm10, n, isFiniteNumber(cur.pm10) ? cur.pm10 : 25);
+  const usAqiSeries = fillGaps(aqJson.hourly?.us_aqi, n, isFiniteNumber(cur.us_aqi) ? cur.us_aqi : 50);
+  const euAqiSeries = fillGaps(aqJson.hourly?.european_aqi, n, isFiniteNumber(cur.european_aqi) ? cur.european_aqi : 35);
+  const no2Series = fillGaps(aqJson.hourly?.nitrogen_dioxide, n, isFiniteNumber(cur.nitrogen_dioxide) ? cur.nitrogen_dioxide : 18);
+  const so2Series = fillGaps(aqJson.hourly?.sulphur_dioxide, n, isFiniteNumber(cur.sulphur_dioxide) ? cur.sulphur_dioxide : 6);
+  const ozoneSeries = fillGaps(aqJson.hourly?.ozone, n, isFiniteNumber(cur.ozone) ? cur.ozone : 42);
 
   const allHourly: HourlyAirPoint[] = hourlyTimes.map((time, i) => ({
     time,
     hourLabel: time.slice(11, 16),
     dateLabel: `${time.slice(5, 10)} ${time.slice(11, 16)}`,
-    pm25: Number((aqJson.hourly?.pm2_5?.[i] ?? 0).toFixed(1)),
-    pm10: Number((aqJson.hourly?.pm10?.[i] ?? 0).toFixed(1)),
-    usAqi: Math.round(aqJson.hourly?.us_aqi?.[i] ?? 0),
-    euAqi: Math.round(aqJson.hourly?.european_aqi?.[i] ?? 0),
-    no2: Number((aqJson.hourly?.nitrogen_dioxide?.[i] ?? 0).toFixed(1)),
-    so2: Number((aqJson.hourly?.sulphur_dioxide?.[i] ?? 0).toFixed(1)),
-    ozone: Number((aqJson.hourly?.ozone?.[i] ?? 0).toFixed(1)),
+    pm25: round1(pm25Series[i]),
+    pm10: round1(pm10Series[i]),
+    usAqi: Math.round(usAqiSeries[i]),
+    euAqi: Math.round(euAqiSeries[i]),
+    no2: round1(no2Series[i]),
+    so2: round1(so2Series[i]),
+    ozone: round1(ozoneSeries[i]),
     windSpeedKmh: windByTime.get(time) ?? windSpeedKmh,
   }));
 
+  // Locate the current local hour. `current.time` is local (timezone=auto); hourly times are local too.
+  const currentLocalPrefix = typeof cur.time === 'string' && cur.time.length >= 13 ? cur.time.slice(0, 13) : null;
+  let nowIdx = currentLocalPrefix ? hourlyTimes.findIndex((t) => t.slice(0, 13) >= currentLocalPrefix) : -1;
+  if (nowIdx < 0) nowIdx = Math.max(0, n - 48);
+
   // Next 24 hours forecast (from current local hour)
-  const hourly = allHourly.slice(nowIdx, Math.min(nowIdx + 24, allHourly.length));
+  const hourly = allHourly.slice(nowIdx, Math.min(nowIdx + 24, n));
 
   // 48-hour continuous window (past 24h + next 24h) for trend visualization
   const start48 = Math.max(0, nowIdx - 24);
-  const hourly48 = allHourly.slice(start48, Math.min(start48 + 48, allHourly.length));
+  const hourly48 = allHourly.slice(start48, Math.min(start48 + 48, n));
 
   // Compute 7-day daily summary buckets
-  const todayDateStr = (aqJson.current?.time || new Date().toISOString()).slice(0, 10);
+  const todayDateStr = (currentLocalPrefix ?? hourly[0]?.time ?? new Date().toISOString()).slice(0, 10);
   const byDay = new Map<string, HourlyAirPoint[]>();
   for (const pt of allHourly) {
     const dayKey = pt.time.slice(0, 10);
@@ -212,23 +345,19 @@ export async function fetchAirQuality(
     byDay.set(dayKey, list);
   }
 
+  const avg = (vals: number[]) => vals.reduce((s, v) => s + v, 0) / Math.max(1, vals.length);
+
   const dailyTrends: DailyAirTrend[] = Array.from(byDay.entries())
     .sort(([a], [b]) => a.localeCompare(b))
     .slice(-7)
     .map(([date, pts]) => {
-      const n = Math.max(1, pts.length);
       const pm25Vals = pts.map((p) => p.pm25);
-      const avgPm25 = Number((pm25Vals.reduce((s, v) => s + v, 0) / n).toFixed(1));
-      const maxPm25 = Number(Math.max(...pm25Vals).toFixed(1));
-      const minPm25 = Number(Math.min(...pm25Vals).toFixed(1));
-      const avgUsAqi = Math.round(pts.reduce((s, p) => s + p.usAqi, 0) / n);
-      const maxUsAqi = Math.round(Math.max(...pts.map((p) => p.usAqi)));
-      const avgEuAqi = Math.round(pts.reduce((s, p) => s + p.euAqi, 0) / n);
-      const avgNo2 = Number((pts.reduce((s, p) => s + p.no2, 0) / n).toFixed(1));
-      const avgPm10 = Number((pts.reduce((s, p) => s + p.pm10, 0) / n).toFixed(1));
-      const avgOzone = Number((pts.reduce((s, p) => s + p.ozone, 0) / n).toFixed(1));
+      const avgPm25 = round1(avg(pm25Vals));
+      const avgPm10 = round1(avg(pts.map((p) => p.pm10)));
+      const avgNo2 = round1(avg(pts.map((p) => p.no2)));
+      const avgOzone = round1(avg(pts.map((p) => p.ozone)));
 
-      // Dominant pollutant based on ratio to WHO 24h/8h reference thresholds
+      // Dominant pollutant based on ratio to WHO 2021 24h/8h guideline levels
       const ratios: Array<{ name: DailyAirTrend['dominantPollutant']; ratio: number }> = [
         { name: 'PM2.5', ratio: avgPm25 / 15 },
         { name: 'PM10', ratio: avgPm10 / 45 },
@@ -236,17 +365,19 @@ export async function fetchAirQuality(
         { name: 'Ozone', ratio: avgOzone / 100 },
       ];
       ratios.sort((a, b) => b.ratio - a.ratio);
+      const avgUsAqi = Math.round(avg(pts.map((p) => p.usAqi)));
 
       return {
         date,
         dayLabel: date === todayDateStr ? 'Today' : formatShortDay(date),
         isForecast: date > todayDateStr,
         avgPm25,
-        maxPm25,
-        minPm25,
+        maxPm25: round1(Math.max(...pm25Vals)),
+        minPm25: round1(Math.min(...pm25Vals)),
+        avgPm10,
         avgUsAqi,
-        maxUsAqi,
-        avgEuAqi,
+        maxUsAqi: Math.round(Math.max(...pts.map((p) => p.usAqi))),
+        avgEuAqi: Math.round(avg(pts.map((p) => p.euAqi))),
         avgNo2,
         avgOzone,
         dominantPollutant: ratios[0].name,
@@ -254,50 +385,51 @@ export async function fetchAirQuality(
       };
     });
 
-  // Compute cleanest 2-hour ventilation window over the next 24 hours
+  const currentPm25 = round1(isFiniteNumber(cur.pm2_5) ? cur.pm2_5 : hourly[0]?.pm25 ?? 15);
+
+  // Cleanest 2-hour ventilation window over the next 24 hours
   let bestIdx = 0;
   let bestAvg = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < Math.max(1, hourly.length - 1); i++) {
-    const avg = (hourly[i].pm25 + (hourly[i + 1]?.pm25 ?? hourly[i].pm25)) / 2;
-    if (avg < bestAvg) {
-      bestAvg = avg;
+  for (let i = 0; i < hourly.length; i++) {
+    const pairAvg = (hourly[i].pm25 + (hourly[i + 1]?.pm25 ?? hourly[i].pm25)) / 2;
+    if (pairAvg < bestAvg) {
+      bestAvg = pairAvg;
       bestIdx = i;
     }
   }
 
   const bestStart = hourly[bestIdx]?.hourLabel || '14:00';
-  const bestEnd = hourly[Math.min(bestIdx + 2, hourly.length - 1)]?.hourLabel || '16:00';
-  const roundedBestPm25 = Number((Number.isFinite(bestAvg) ? bestAvg : 20).toFixed(1));
+  const endPoint = hourly[bestIdx + 2];
+  const bestEnd = endPoint?.hourLabel || addHoursToLabel(bestStart, 2);
+  const roundedBestPm25 = round1(Number.isFinite(bestAvg) ? bestAvg : currentPm25);
 
   // Trend summary comparing next 24h vs previous 24h
   const prev24 = allHourly.slice(Math.max(0, nowIdx - 24), nowIdx);
-  const prevAvgPm25 =
-    prev24.length > 0 ? prev24.reduce((s, p) => s + p.pm25, 0) / prev24.length : hourly[0]?.pm25 ?? 15;
-  const nextAvgPm25 =
-    hourly.length > 0 ? hourly.reduce((s, p) => s + p.pm25, 0) / hourly.length : prevAvgPm25;
+  const prevAvgPm25 = prev24.length > 0 ? avg(prev24.map((p) => p.pm25)) : hourly[0]?.pm25 ?? currentPm25;
+  const nextAvgPm25 = hourly.length > 0 ? avg(hourly.map((p) => p.pm25)) : prevAvgPm25;
   const rawDeltaPct = prevAvgPm25 > 0.5 ? ((nextAvgPm25 - prevAvgPm25) / prevAvgPm25) * 100 : 0;
-  const pm25DeltaPct = Number(rawDeltaPct.toFixed(1));
+  const pm25DeltaPct = round1(rawDeltaPct);
 
-  let peakPt = hourly[0] || { hourLabel: '08:00', pm25: 0 };
-  let cleanestPt = hourly[0] || { hourLabel: '14:00', pm25: 0 };
+  let peakPt: { hourLabel: string; pm25: number } = hourly[0] || { hourLabel: '08:00', pm25: currentPm25 };
+  let cleanestPt: { hourLabel: string; pm25: number } = hourly[0] || { hourLabel: '14:00', pm25: currentPm25 };
   for (const pt of hourly) {
     if (pt.pm25 > peakPt.pm25) peakPt = pt;
     if (pt.pm25 < cleanestPt.pm25) cleanestPt = pt;
   }
 
-  const currentPm25 = Number((aqJson.current?.pm2_5 ?? hourly[0]?.pm25 ?? 15).toFixed(1));
   const trendSummary: AirTrendSummary = {
     direction: pm25DeltaPct <= -6 ? 'Improving' : pm25DeltaPct >= 6 ? 'Worsening' : 'Stable',
     pm25DeltaPct,
-    whoPm25Ratio: Number((currentPm25 / 15).toFixed(1)),
+    whoPm25Ratio: round1(currentPm25 / 15),
     peakHourLabel: peakPt.hourLabel,
     peakPm25: peakPt.pm25,
     cleanestHourLabel: cleanestPt.hourLabel,
     cleanestPm25: cleanestPt.pm25,
   };
 
-  const currentUsAqi = Math.round(aqJson.current?.us_aqi ?? hourly[0]?.usAqi ?? 50);
-  const data: AirQualityData = {
+  const currentUsAqi = Math.round(isFiniteNumber(cur.us_aqi) ? cur.us_aqi : hourly[0]?.usAqi ?? 50);
+
+  return {
     city,
     country,
     latitude: latFixed,
@@ -305,13 +437,13 @@ export async function fetchAirQuality(
     fetchedAt: new Date().toISOString(),
     current: {
       usAqi: currentUsAqi,
-      euAqi: Math.round(aqJson.current?.european_aqi ?? hourly[0]?.euAqi ?? 35),
+      euAqi: Math.round(isFiniteNumber(cur.european_aqi) ? cur.european_aqi : hourly[0]?.euAqi ?? 35),
       pm25: currentPm25,
-      pm10: Number((aqJson.current?.pm10 ?? hourly[0]?.pm10 ?? 25).toFixed(1)),
-      no2: Number((aqJson.current?.nitrogen_dioxide ?? 18).toFixed(1)),
-      so2: Number((aqJson.current?.sulphur_dioxide ?? 6).toFixed(1)),
-      ozone: Number((aqJson.current?.ozone ?? 42).toFixed(1)),
-      co: Number((aqJson.current?.carbon_monoxide ?? 340).toFixed(0)),
+      pm10: round1(isFiniteNumber(cur.pm10) ? cur.pm10 : hourly[0]?.pm10 ?? 25),
+      no2: round1(isFiniteNumber(cur.nitrogen_dioxide) ? cur.nitrogen_dioxide : hourly[0]?.no2 ?? 18),
+      so2: round1(isFiniteNumber(cur.sulphur_dioxide) ? cur.sulphur_dioxide : hourly[0]?.so2 ?? 6),
+      ozone: round1(isFiniteNumber(cur.ozone) ? cur.ozone : hourly[0]?.ozone ?? 42),
+      co: Math.round(isFiniteNumber(cur.carbon_monoxide) ? cur.carbon_monoxide : 340),
       temperatureC,
       humidityPct,
       windSpeedKmh,
@@ -333,11 +465,11 @@ export async function fetchAirQuality(
     dailyTrends,
     trendSummary,
   };
+}
 
-  AQ_CACHE.set(cacheKey, {
-    expiresAt: Date.now() + 5 * 60 * 1000,
-    data,
-  });
-
-  return data;
+function addHoursToLabel(label: string, hours: number): string {
+  const [h, m] = label.split(':').map(Number);
+  if (!Number.isFinite(h)) return label;
+  const next = (h + hours) % 24;
+  return `${String(next).padStart(2, '0')}:${String(Number.isFinite(m) ? m : 0).padStart(2, '0')}`;
 }

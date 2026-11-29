@@ -25,6 +25,10 @@
 - **Day-by-Day Forecast Advisories**: Generates structured **Safe**, **Caution**, or **Avoid Outdoors** verdicts for today and upcoming forecast days, complete with carry checklists (e.g., rescue inhaler, sealed N95/FFP2 mask, antihistamine), highest-risk windows, and indoor alternatives.
 - Full transparency and control: inspect, manually add, or delete any remembered health detail at any time.
 
+### Works Without an AI Key (Built-in Offline Advisor)
+- If `GEMINI_API_KEY` is missing or the AI service fails, plans, chat replies, health forecasts, and memory extraction fall back to a deterministic rule-based advisor driven by the same live air data and your private profile.
+- Responses are clearly labelled in the UI when they come from the built-in advisor instead of GenAI.
+
 ### 4. GenAI Low-Emission Routines & Indoor Air Hacks
 - Generates structured daily plans grounded in live local AQI, weather, household profile (children, seniors, heating type, cooking fuel, air purifier availability, commute mode), synced fitness load, and health memory:
   - **Low-Emission Daily Routines** with estimated PM2.5 exposure reduction and kg CO₂e saved.
@@ -34,12 +38,14 @@
 
 ### 5. Community Challenges & Privacy-Safe Leaderboard
 - Pre-seeded and custom neighborhood challenges across **Mobility**, **Indoor Air**, **Energy & Heating**, and **Community Action**.
-- Daily per-challenge completion deduplication with atomic point awards, CO₂e tracking, and daily streaks.
+- Daily per-challenge completion deduplication with atomic point awards, CO₂e tracking, and daily streaks (streaks reset after a missed day).
+- Create up to 30 private custom challenges and remove them at any time.
 - **Global** and **City-Scoped** leaderboards that strictly respect each user's **Leaderboard Opt-In** and **Anonymous Handle** settings (never exposing emails, addresses, health data, or workouts).
 
 ### 6. Direct Fitness App & Wearable Integration
 - **Strava & Fitbit OAuth 2.0** popup integrations with AES-256-GCM encrypted token storage on the server and one-click activity sync.
-- **GPX & CSV Workout Import** (supports exports from Apple Health, Garmin, Polar, Samsung Health, and Strava).
+- **Strava & Fitbit token refresh**: expired access tokens are refreshed automatically before syncing.
+- **GPX & CSV Workout Import**: header-aware CSV parsing (quoted fields, `h:mm:ss` or seconds, km/mi/m distances, dates, up to 25 rows per file) and GPX heart-rate extensions.
 - **Web Bluetooth Heart-Rate Sensor Pairing** (`heart_rate` GATT service) for live BPM reading in supported Chromium browsers.
 - **Air-Adjusted Respiratory Load Scoring** (`Low`, `Moderate`, `Elevated`, `High`) comparing workout duration, intensity, and outdoor/indoor setting against live local PM2.5.
 
@@ -74,12 +80,14 @@
 ├── server/
 │   ├── db.ts                       # SQLite schema, WAL setup, indexes, and initial challenge/peer seeding
 │   ├── security.ts                 # scrypt hashing, HMAC session tokens, AES-256-GCM encryption, rate limiting
-│   ├── airQuality.ts               # Open-Meteo geocoding, live AQI, 48h & 7-day trend aggregation
-│   └── gemini.ts                   # Server-side GenAI plans, contextual chat, health memory extraction & forecast advice
+│   ├── airQuality.ts               # Open-Meteo geocoding, live AQI, 48h & 7-day trend aggregation (gap-filled, cached)
+│   ├── gemini.ts                   # Server-side GenAI plans, chat, memory extraction & forecast advice (output sanitized)
+│   └── offlineAdvisor.ts           # Rule-based fallback guidance when GenAI is unavailable
 ├── src/
 │   ├── App.tsx                     # Workspace shell, sidebar navigation, theme/accent sync, ErrorBoundary
 │   ├── types.ts                    # Shared TypeScript interfaces
 │   ├── lib/api.ts                  # Typed API client with in-memory Bearer token management
+│   ├── lib/workoutCsv.ts           # Header-aware CSV workout parser
 │   └── components/
 │       ├── AuthGate.tsx            # Split-screen auth (Test Sandbox, Google OAuth, Email/Password)
 │       ├── OverviewView.tsx        # Live AQI dashboard, city search, ventilation window & 24h chart
@@ -91,6 +99,7 @@
 │       ├── SocialShareView.tsx     # Canvas impact card generator & social platform sharing
 │       ├── PrivacySettingsView.tsx # Workspace customization & GDPR privacy controls
 │       └── ErrorBoundary.tsx       # Resilient React error boundary
+├── tests/                          # node:test suites (API end-to-end with mocked upstreams + unit tests)
 ├── .env.example                    # Environment variable template
 ├── LICENSE                         # MIT License
 └── package.json                    # Scripts and dependencies
@@ -101,12 +110,15 @@
 ## Security & Privacy Architecture
 
 - **Authentication & Session Isolation**:
-  - Passwords are hashed server-side using `crypto.scrypt` with unique 16-byte random salts and verified with `crypto.timingSafeEqual`.
+  - Passwords are hashed server-side using asynchronous `crypto.scrypt` with unique 16-byte random salts and verified with `crypto.timingSafeEqual`; failed logins take the same time whether or not the email exists.
+  - Google Sign-In only links accounts by email when Google reports the email as verified, and the OAuth popup posts its one-time code only to the app's own origin.
   - Revocable session tokens are hashed (HMAC-SHA256) before storage in SQLite and kept strictly in React memory on the client (never persisted in `localStorage` or `sessionStorage`).
   - **Instant Test Login** creates an isolated per-session sandbox user so testers never see each other's profiles, workouts, or chats.
 - **Strict Row-Level Authorization**: Every private route (`/api/profile`, `/api/assistant/*`, `/api/health-advisor/*`, `/api/challenges/*`, `/api/fitness/*`, `/api/privacy/*`) enforces server-side Bearer authentication and scopes all SQL queries strictly with `WHERE user_id = ?`.
 - **Encrypted Third-Party Tokens**: Strava and Fitbit OAuth tokens are encrypted at rest with AES-256-GCM and exchanged strictly on the server with CSRF `state` verification.
-- **Input Validation & Parameterized Queries**: All request payloads are validated with `zod`, all SQLite statements are parameterized, and auth/AI endpoints are rate-limited.
+- **Input Validation & Parameterized Queries**: All request payloads are validated with `zod`, all SQLite statements are parameterized, and auth, AI, air-quality, challenge, and fitness endpoints are rate-limited.
+- **Hardened Responses**: `Cache-Control: no-store` on all API responses, a Content Security Policy in production, and generic error messages (details stay in server logs).
+- **Housekeeping**: expired sessions and OAuth state, abandoned sandbox accounts (after 7 days), and old cached AI generations are pruned automatically.
 - **Server-Side AI Keys**: `GEMINI_API_KEY` is accessed exclusively on the backend and never exposed to client bundles.
 
 ---
@@ -114,7 +126,7 @@
 ## Local Setup & Running
 
 ### Prerequisites
-- Node.js 20+ (Node 22+ recommended)
+- Node.js 22.18+ (`npm start` runs `server.ts` directly using Node's built-in TypeScript support)
 - npm
 
 ### 1. Install Dependencies
@@ -131,9 +143,12 @@ cp .env.example .env
 
 | Variable | Required | Description |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Yes (for AI features) | Server-side API key for `@google/genai` |
+| `GEMINI_API_KEY` | Recommended | Server-side API key for `@google/genai`. Without it, the built-in offline advisor is used |
+| `GEMINI_MODEL` | Optional | Override the Gemini model name |
 | `APP_URL` | Recommended | Public base URL of the app (used for OAuth callbacks) |
-| `SESSION_SECRET` | Optional | 32+ char secret for HMAC token hashing & AES-256-GCM token encryption (auto-generates an ephemeral fallback if omitted) |
+| `SESSION_SECRET` | Recommended | 32+ char secret for HMAC token hashing & AES-256-GCM token encryption. If omitted, one is generated and persisted in `DATA_DIR/.session-secret` |
+| `DATA_DIR` | Optional | SQLite data directory (default `./data`); point at a persistent volume in production |
+| `PORT` / `HOST` / `TRUST_PROXY_HOPS` | Optional | Listening port (3000), interface (`0.0.0.0`), and number of trusted reverse proxies (1) |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Optional | Enables Sign in with Google OAuth 2.0 |
 | `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` | Optional | Enables direct Strava activity sync |
 | `FITBIT_CLIENT_ID` / `FITBIT_CLIENT_SECRET` | Optional | Enables direct Fitbit activity sync |
@@ -144,12 +159,15 @@ npm run dev
 ```
 The full-stack server runs on `http://localhost:3000`.
 
-### 4. Type-Check & Build for Production
+### 4. Type-Check, Test & Build for Production
 ```bash
 npm run lint
+npm test
 npm run build
 NODE_ENV=production npm start
 ```
+
+`npm test` boots the real server against a temporary database with mocked Open-Meteo responses, so it needs no network access or API keys. A health probe is available at `GET /api/health`.
 
 ---
 
@@ -164,7 +182,7 @@ If enabling optional OAuth providers, register these exact callback paths agains
 
 ## Deployment Notes
 
-- **Recommended Hosting (Zero Changes Required)**: Deploy directly on any persistent Node.js host such as **Render**, **Railway**, **Fly.io**, or **Google Cloud Run** (mount a persistent disk for `./data/breathewise.sqlite` or migrate the data layer to a managed database for multi-instance scaling).
+- **Recommended Hosting (Zero Changes Required)**: Deploy directly on any persistent Node.js host such as **Render**, **Railway**, **Fly.io**, or **Google Cloud Run** (mount a persistent disk and set `DATA_DIR` to it, or migrate the data layer to a managed database for multi-instance scaling). Set `SESSION_SECRET` so sessions and stored fitness tokens survive redeploys.
 - **Netlify Note**: Because this application runs an Express backend (`server.ts`) with a local SQLite database file, it cannot be deployed directly as a static Netlify site without converting `/api/*` routes to Netlify Functions and replacing SQLite with a hosted database (e.g., Turso, PostgreSQL/Neon, or Firestore).
 
 ---

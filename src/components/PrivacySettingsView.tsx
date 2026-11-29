@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Download, Moon, ShieldCheck, Sun, Trash2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AccentTheme, PrivacySettings, UserAccount, WorkspacePreferences } from '../types';
@@ -28,6 +28,25 @@ export function PrivacySettingsView({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  useEffect(() => {
+    setDisplayName(user.displayName);
+  }, [user.displayName]);
+
+  useEffect(() => {
+    if (!savedNotice) return;
+    const t = window.setTimeout(() => setSavedNotice(null), 3000);
+    return () => window.clearTimeout(t);
+  }, [savedNotice]);
+
+  useEffect(() => {
+    if (!confirmDeleteOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deleting) setConfirmDeleteOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmDeleteOpen, deleting]);
+
   const patchSettings = async (patch: {
     displayName?: string;
     preferences?: Partial<WorkspacePreferences>;
@@ -40,7 +59,6 @@ export function PrivacySettingsView({
       const { user: updated } = await api.updateProfile(patch);
       onUserUpdated(updated);
       setSavedNotice('Settings saved to your private account.');
-      setTimeout(() => setSavedNotice(null), 2400);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
@@ -57,8 +75,11 @@ export function PrivacySettingsView({
       const a = document.createElement('a');
       a.href = url;
       a.download = `breathewise-private-export-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      // Revoking synchronously can cancel the download in some browsers
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setSavedNotice('Downloaded your complete personal data archive (JSON).');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Export failed.');
@@ -66,6 +87,7 @@ export function PrivacySettingsView({
   };
 
   const handleClearChat = async () => {
+    if (!window.confirm('Permanently clear all of your AI advisor conversations?')) return;
     setError(null);
     try {
       await api.clearChatHistory();
@@ -194,6 +216,7 @@ export function PrivacySettingsView({
                   <button
                     key={scale}
                     type="button"
+                    disabled={saving}
                     onClick={() => patchSettings({ preferences: { aqiScale: scale } })}
                     className={`py-1.5 text-xs font-medium rounded-md transition-colors ${
                       user.preferences.aqiScale === scale
@@ -216,6 +239,7 @@ export function PrivacySettingsView({
                   <button
                     key={density}
                     type="button"
+                    disabled={saving}
                     onClick={() => patchSettings({ preferences: { density } })}
                     className={`py-1.5 text-xs font-medium rounded-md capitalize transition-colors ${
                       user.preferences.density === density

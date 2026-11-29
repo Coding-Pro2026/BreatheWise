@@ -74,6 +74,7 @@ export interface DailyAirTrend {
   avgPm25: number;
   maxPm25: number;
   minPm25: number;
+  avgPm10: number;
   avgUsAqi: number;
   maxUsAqi: number;
   avgEuAqi: number;
@@ -133,6 +134,9 @@ export interface CitySearchResult {
   longitude: number;
 }
 
+/** Which engine produced a generated response: the Gemini model or the built-in rule-based advisor. */
+export type GuidanceEngine = 'gemini' | 'offline';
+
 export interface AiDailyRoutine {
   timeWindow: string;
   title: string;
@@ -174,6 +178,7 @@ export interface AiActionPlan {
     points: number;
     co2SavedKg: number;
   };
+  engine?: GuidanceEngine;
 }
 
 export interface ChatMessage {
@@ -237,6 +242,7 @@ export interface AuthConfigStatus {
   googleConfigured: boolean;
   stravaConfigured: boolean;
   fitbitConfigured: boolean;
+  aiConfigured: boolean;
   appUrl: string;
 }
 
@@ -280,5 +286,6 @@ export interface PersonalizedHealthAdvice {
   }>;
   dayByDayForecast: HealthDayAdvisory[];
   clinicalDisclaimer: string;
+  engine?: GuidanceEngine;
 }
 

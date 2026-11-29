@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
@@ -16,17 +16,29 @@ import {
   Wind,
   X,
 } from 'lucide-react';
-import { api, setAuthToken } from './lib/api';
+import { api, setAuthToken, setUnauthorizedHandler } from './lib/api';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
-import { OverviewView } from './components/OverviewView';
-import { AirTrendsView } from './components/AirTrendsView';
-import { HealthAdviceView } from './components/HealthAdviceView';
-import { AssistantView } from './components/AssistantView';
-import { CommunityView } from './components/CommunityView';
-import { FitnessView } from './components/FitnessView';
-import { SocialShareView } from './components/SocialShareView';
-import { PrivacySettingsView } from './components/PrivacySettingsView';
+// Workspace views are code-split so the sign-in screen loads without the charting libraries
+const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
+const AirTrendsView = lazy(() => import('./components/AirTrendsView').then((m) => ({ default: m.AirTrendsView })));
+const HealthAdviceView = lazy(() => import('./components/HealthAdviceView').then((m) => ({ default: m.HealthAdviceView })));
+const AssistantView = lazy(() => import('./components/AssistantView').then((m) => ({ default: m.AssistantView })));
+const CommunityView = lazy(() => import('./components/CommunityView').then((m) => ({ default: m.CommunityView })));
+const FitnessView = lazy(() => import('./components/FitnessView').then((m) => ({ default: m.FitnessView })));
+const SocialShareView = lazy(() => import('./components/SocialShareView').then((m) => ({ default: m.SocialShareView })));
+const PrivacySettingsView = lazy(() =>
+  import('./components/PrivacySettingsView').then((m) => ({ default: m.PrivacySettingsView }))
+);
+
+function ViewFallback() {
+  return (
+    <div className="space-y-4" aria-busy="true" aria-label="Loading view">
+      <div className="h-28 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl animate-pulse" />
+      <div className="h-64 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl animate-pulse" />
+    </div>
+  );
+}
 import type { AirQualityData, CitySearchResult, UserAccount } from './types';
 
 type TabKey =
@@ -66,6 +78,20 @@ function AppShell() {
   const [aqError, setAqError] = useState<string | null>(null);
   const [currentRank, setCurrentRank] = useState<number | null>(null);
   const [challengeRefreshSignal, setChallengeRefreshSignal] = useState(0);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const aqRequestId = useRef(0);
+  const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
+
+  // Mobile drawer: move focus inside when opened and close on Escape from anywhere
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    drawerCloseRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileMenuOpen]);
 
   const activeTheme = user ? user.preferences.theme : guestTheme;
   const activeAccent = user ? user.preferences.accent : 'teal';
@@ -83,16 +109,32 @@ function AppShell() {
     root.setAttribute('data-reduced-motion', String(reducedMotion));
   }, [activeTheme, activeAccent, reducedMotion]);
 
+  // Expired or revoked sessions return the user to the sign-in screen with an explanation
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setUser(null);
+      setAirQuality(null);
+      setCurrentRank(null);
+      setAuthNotice('Your session has expired. Please sign in again.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
   const loadAirQuality = useCallback(async (lat: number, lon: number, city: string) => {
+    // Ignore responses from superseded requests (e.g. rapid city switching)
+    const requestId = ++aqRequestId.current;
     setAqLoading(true);
     setAqError(null);
     try {
       const { airQuality: data } = await api.getAirQuality(lat, lon, city);
-      setAirQuality(data);
+      if (requestId === aqRequestId.current) setAirQuality(data);
     } catch (err) {
-      setAqError(err instanceof Error ? err.message : 'Unable to fetch live air quality.');
+      if (requestId === aqRequestId.current) {
+        setAqError(err instanceof Error ? err.message : 'Unable to fetch live air quality.');
+      }
     } finally {
-      setAqLoading(false);
+      if (requestId === aqRequestId.current) setAqLoading(false);
     }
   }, []);
 
@@ -111,11 +153,14 @@ function AppShell() {
       });
   }, [user?.id, user?.points, user?.privacy.leaderboardOptIn]);
 
-  const handleAuthenticated = (token: string, account: UserAccount) => {
+  const handleAuthenticated = useCallback((token: string, account: UserAccount) => {
     setAuthToken(token);
+    setAuthNotice(null);
+    setAirQuality(null);
+    setAqError(null);
     setUser(account);
     setActiveTab('overview');
-  };
+  }, []);
 
   const handleSignOut = async () => {
     try {
@@ -126,8 +171,20 @@ function AppShell() {
       setAuthToken(null);
       setUser(null);
       setAirQuality(null);
+      setAqError(null);
       setCurrentRank(null);
+      setMobileMenuOpen(false);
     }
+  };
+
+  // The server already erased the account and its sessions; just reset local state
+  const handleAccountDeleted = () => {
+    setAuthToken(null);
+    setUser(null);
+    setAirQuality(null);
+    setAqError(null);
+    setCurrentRank(null);
+    setAuthNotice('Your account and all associated data were permanently deleted.');
   };
 
   const handleToggleTheme = async () => {
@@ -136,12 +193,12 @@ function AppShell() {
       return;
     }
     const nextTheme = user.preferences.theme === 'dark' ? 'light' : 'dark';
-    setUser({ ...user, preferences: { ...user.preferences, theme: nextTheme } });
+    setUser((prev) => (prev ? { ...prev, preferences: { ...prev.preferences, theme: nextTheme } } : prev));
     try {
       const { user: updated } = await api.updateProfile({ preferences: { theme: nextTheme } });
       setUser(updated);
     } catch {
-      // Optimistic state remains synced locally
+      // Optimistic state remains applied locally; it will re-sync on the next successful save
     }
   };
 
@@ -161,6 +218,7 @@ function AppShell() {
     return (
       <AuthGate
         theme={guestTheme}
+        notice={authNotice}
         onToggleTheme={handleToggleTheme}
         onAuthenticated={handleAuthenticated}
       />
@@ -225,7 +283,12 @@ function AppShell() {
 
       {/* Mobile Drawer Navigation */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
           <div
             className="fixed inset-0 bg-slate-950/50"
             onClick={() => setMobileMenuOpen(false)}
@@ -239,6 +302,7 @@ function AppShell() {
                 </span>
               </div>
               <button
+                ref={drawerCloseRef}
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 className="p-1.5 text-slate-500"
@@ -341,6 +405,7 @@ function AppShell() {
               exit={reducedMotion ? undefined : { opacity: 0, y: -4 }}
               transition={{ duration: 0.16 }}
             >
+              <Suspense fallback={<ViewFallback />}>
               {activeTab === 'overview' && (
                 <OverviewView
                   user={user}
@@ -400,9 +465,10 @@ function AppShell() {
                 <PrivacySettingsView
                   user={user}
                   onUserUpdated={setUser}
-                  onAccountDeleted={handleSignOut}
+                  onAccountDeleted={handleAccountDeleted}
                 />
               )}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </main>

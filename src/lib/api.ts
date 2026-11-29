@@ -7,6 +7,7 @@ import type {
   CitySearchResult,
   FitnessActivity,
   FitnessConnection,
+  GuidanceEngine,
   HealthConditionProfile,
   HealthMemoryFact,
   LeaderboardEntry,
@@ -17,9 +18,15 @@ import type {
 
 // Strictly in-memory session bearer token (never stored in localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
+}
+
+/** Registers a callback fired when an authenticated request is rejected (expired/revoked session). */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export function getAuthToken(): string | null {
@@ -43,22 +50,41 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  const sentToken = inMemoryToken;
+  if (sentToken) {
+    headers.set('Authorization', `Bearer ${sentToken}`);
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError('Network error: unable to reach BreatheWise. Check your connection and try again.', 0);
+  }
 
   const isJson = response.headers.get('content-type')?.includes('application/json');
-  const data = isJson ? await response.json() : null;
+  let data: any = null;
+  if (isJson) {
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+  }
 
   if (!response.ok) {
+    // A rejected session token means the session expired or was revoked elsewhere
+    if (response.status === 401 && sentToken && sentToken === inMemoryToken && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     const message =
       (data && typeof data.error === 'string' && data.error) ||
-      `Request failed with status ${response.status}`;
+      (response.status === 429
+        ? 'Too many requests. Please wait a moment and try again.'
+        : `Request failed with status ${response.status}`);
     throw new ApiError(message, response.status, data || undefined);
   }
 
@@ -142,6 +168,7 @@ export const api = {
       userMessage: ChatMessage;
       assistantMessage: ChatMessage;
       newlyRemembered: HealthMemoryFact[];
+      engine?: GuidanceEngine;
     }>('/api/assistant/chat', {
       method: 'POST',
       body: JSON.stringify({ message }),
@@ -194,6 +221,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  deleteChallenge: (id: string) =>
+    request<{ ok: boolean }>(`/api/challenges/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   completeChallenge: (id: string) =>
     request<{ user: UserAccount; awardedPoints: number; co2SavedKg: number }>(
@@ -257,6 +287,18 @@ export function formatDistance(km: number, unit: WorkspacePreferences['distanceU
     return `${(km * 0.621371).toFixed(1)} mi`;
   }
   return `${km.toFixed(1)} km`;
+}
+
+export function formatSpeed(kmh: number, unit: WorkspacePreferences['distanceUnit']): string {
+  if (unit === 'mi') {
+    return `${(kmh * 0.621371).toFixed(1)} mph`;
+  }
+  return `${kmh.toFixed(1)} km/h`;
+}
+
+/** Only accept window messages from our own origin (OAuth popups are served by this app). */
+export function isTrustedWindowMessage(event: MessageEvent): boolean {
+  return event.origin === window.location.origin;
 }
 
 export function getRiskStyle(level: AirQualityData['riskLevel']): {

@@ -5,27 +5,28 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
-import { db, initDatabase, generateAnonymousHandle } from './server/db.ts';
+import { db, initDatabase, generateAnonymousHandle, cleanupStaleData } from './server/db.ts';
 import {
   createOneTimeExchangeCode,
   consumeOneTimeExchangeCode,
   createSession,
-  decryptSecret,
   encryptSecret,
   hashPassword,
   rateLimit,
   requireAuth,
   revokeSession,
+  tryDecryptSecret,
+  userRateKey,
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/security.ts';
-import { fetchAirQuality, searchCities, WINTER_SMOG_PRESETS } from './server/airQuality.ts';
+import { fetchAirQuality, geocodeCity, searchCities, WINTER_SMOG_PRESETS } from './server/airQuality.ts';
 import {
   extractHealthMemoriesFromMessage,
   generateAdvisorChatReply,
   generatePersonalizedHealthAdvice,
   generateTailoredAirPlan,
+  isAiConfigured,
 } from './server/gemini.ts';
 import type {
   AiActionPlan,
@@ -44,8 +45,11 @@ initDatabase();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
 
-app.set('trust proxy', 1);
+// Number of reverse-proxy hops to trust for client IP / protocol (default: 1, e.g. Cloud Run, Render)
+app.set('trust proxy', Number.isFinite(Number(process.env.TRUST_PROXY_HOPS)) ? Number(process.env.TRUST_PROXY_HOPS) : 1);
+app.disable('x-powered-by');
 app.use(express.json({ limit: '512kb' }));
 
 // Baseline security headers (preserving iframe embedding for AI Studio preview)
@@ -53,17 +57,53 @@ app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   next();
 });
+
+// API responses carry private data and must never be cached by browsers or shared proxies
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// Content Security Policy for the production SPA (Vite dev server needs inline scripts for HMR)
+const PROD_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+/** Wraps async route handlers so rejected promises reach the Express error handler (Express 4). */
+type AsyncRoute = (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<unknown>;
+function asyncHandler(fn: AsyncRoute) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    fn(req as AuthenticatedRequest, res, next).catch(next);
+  };
+}
+
+function firstHeaderValue(value: string | string[] | undefined): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return (raw || '').split(',')[0].trim();
+}
 
 function getAppUrl(req?: Request): string {
   if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
     return process.env.APP_URL.replace(/\/+$/, '');
   }
   if (req) {
-    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-    const host = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
-    return `${proto}://${host}`.replace(/\/+$/, '');
+    // req.protocol already honours X-Forwarded-Proto via the trust proxy setting
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    const host = firstHeaderValue(req.headers['x-forwarded-host']) || req.get('host') || `localhost:${PORT}`;
+    // Reject malformed Host values so they cannot be reflected into OAuth redirect URIs
+    const safeHost = /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host) ? host : `localhost:${PORT}`;
+    return `${proto}://${safeHost}`;
   }
   return `http://localhost:${PORT}`;
 }
@@ -76,6 +116,14 @@ function getYesterdayIsoDate(): string {
   const d = new Date();
   d.setUTCDate(d.getUTCDate() - 1);
   return d.toISOString().slice(0, 10);
+}
+
+/** A stored streak only counts while it is unbroken (last action today or yesterday). */
+function effectiveStreak(streakDays: unknown, lastCompletionDate: unknown): number {
+  const streak = Number(streakDays) || 0;
+  if (lastCompletionDate === null || lastCompletionDate === undefined) return streak;
+  const last = String(lastCompletionDate);
+  return last === getTodayIsoDate() || last === getYesterdayIsoDate() ? streak : 0;
 }
 
 function computeRespiratoryLoad(
@@ -121,7 +169,7 @@ function loadUserAccount(userId: string): UserAccount | null {
     .prepare(`
       SELECT
         u.id, u.email, u.display_name, u.anonymous_handle, u.auth_provider, u.is_demo,
-        u.points, u.streak_days, u.co2_saved_kg, u.completed_challenges_count, u.created_at,
+        u.points, u.streak_days, u.last_completion_date, u.co2_saved_kg, u.completed_challenges_count, u.created_at,
         p.city, p.neighborhood, p.latitude, p.longitude, p.household_size,
         p.has_children, p.has_seniors, p.respiratory_sensitivity, p.commute_mode,
         p.home_heating, p.has_air_purifier, p.cooking_fuel,
@@ -143,7 +191,7 @@ function loadUserAccount(userId: string): UserAccount | null {
     authProvider: row.auth_provider as UserAccount['authProvider'],
     isDemo: Boolean(row.is_demo),
     points: Number(row.points),
-    streakDays: Number(row.streak_days),
+    streakDays: effectiveStreak(row.streak_days, row.last_completion_date),
     co2SavedKg: Number(Number(row.co2_saved_kg).toFixed(1)),
     completedChallengesCount: Number(row.completed_challenges_count),
     createdAt: String(row.created_at),
@@ -218,26 +266,39 @@ function escapeHtmlAttr(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function renderPopupResultHtml(payload: Record<string, unknown>, message: string): string {
-  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
-  return `<!doctype html>
+/**
+ * HTML returned to the OAuth popup. The result is posted ONLY to an opener on this exact origin
+ * (never '*'), so a third-party site that opened the popup cannot capture the one-time exchange code.
+ */
+function sendPopupResult(res: Response, status: number, payload: Record<string, unknown>, message: string): void {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  const safeJson = JSON.stringify(payload)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  res
+    .status(status)
+    .setHeader('Content-Security-Policy', `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'`)
+    .setHeader('Cache-Control', 'no-store')
+    .type('html')
+    .send(`<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8" /><title>BreatheWise Authorization</title></head>
   <body style="font-family: system-ui, sans-serif; padding: 24px; color: #0f172a; background: #f8fafc;">
     <p>${escapeHtmlAttr(message)}</p>
-    <script>
+    <script nonce="${nonce}">
       (function () {
         var data = ${safeJson};
-        if (window.opener) {
-          window.opener.postMessage(data, '*');
-          window.close();
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(data, window.location.origin);
+          setTimeout(function () { window.close(); }, 50);
         } else {
           window.location.href = '/';
         }
       })();
     </script>
   </body>
-</html>`;
+</html>`);
 }
 
 // ============================================================================
@@ -249,8 +310,19 @@ app.get('/api/auth/config', (req, res) => {
     googleConfigured: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
     stravaConfigured: Boolean(process.env.STRAVA_CLIENT_ID && process.env.STRAVA_CLIENT_SECRET),
     fitbitConfigured: Boolean(process.env.FITBIT_CLIENT_ID && process.env.FITBIT_CLIENT_SECRET),
+    aiConfigured: isAiConfigured(),
     appUrl: getAppUrl(req),
   });
+});
+
+// Liveness/readiness probe for hosting platforms
+app.get('/api/health', (_req, res) => {
+  try {
+    db.prepare('SELECT 1').get();
+    res.json({ ok: true, uptimeSec: Math.round(process.uptime()) });
+  } catch {
+    res.status(503).json({ ok: false });
+  }
 });
 
 // Quick isolated test sandbox login (strictly per-session private user)
@@ -323,7 +395,7 @@ const registerSchema = z.object({
   neighborhood: z.string().trim().min(2).max(80).optional(),
 });
 
-app.post('/api/auth/register', rateLimit('auth_register', 10, 60_000), (req, res) => {
+app.post('/api/auth/register', rateLimit('auth_register', 10, 60_000), asyncHandler(async (req, res) => {
   const parsed = registerSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
@@ -339,8 +411,15 @@ app.post('/api/auth/register', rateLimit('auth_register', 10, 60_000), (req, res
 
   try {
     const userId = crypto.randomUUID();
-    const passwordHash = hashPassword(parsed.data.password);
+    const passwordHash = await hashPassword(parsed.data.password);
     const handle = generateAnonymousHandle();
+
+    // Resolve real coordinates for the chosen city so air quality matches the profile label
+    const requestedCity = parsed.data.city || 'New Delhi';
+    const geo = await geocodeCity(requestedCity);
+    const city = geo?.name || requestedCity;
+    const latitude = geo?.latitude ?? 28.6139;
+    const longitude = geo?.longitude ?? 77.209;
 
     const tx = db.transaction(() => {
       db.prepare(`
@@ -349,9 +428,9 @@ app.post('/api/auth/register', rateLimit('auth_register', 10, 60_000), (req, res
       `).run(userId, email, passwordHash, parsed.data.displayName, handle);
 
       db.prepare(`
-        INSERT INTO user_profiles (user_id, city, neighborhood)
-        VALUES (?, ?, ?)
-      `).run(userId, parsed.data.city || 'New Delhi', parsed.data.neighborhood || 'Central District');
+        INSERT INTO user_profiles (user_id, city, neighborhood, latitude, longitude)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(userId, city, parsed.data.neighborhood || 'Central District', latitude, longitude);
     });
     tx();
 
@@ -359,17 +438,21 @@ app.post('/api/auth/register', rateLimit('auth_register', 10, 60_000), (req, res
     const user = loadUserAccount(userId);
     res.status(201).json({ token, user });
   } catch (err) {
+    if (err instanceof Error && /UNIQUE constraint failed: users\.email/.test(err.message)) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      return;
+    }
     console.error('Register error:', err);
     res.status(500).json({ error: 'Unable to create account right now.' });
   }
-});
+}));
 
 const loginSchema = z.object({
   email: z.string().trim().email().max(160),
   password: z.string().min(1).max(128),
 });
 
-app.post('/api/auth/login', rateLimit('auth_login', 15, 60_000), (req, res) => {
+app.post('/api/auth/login', rateLimit('auth_login', 15, 60_000), asyncHandler(async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Please enter a valid email and password.' });
@@ -381,7 +464,10 @@ app.post('/api/auth/login', rateLimit('auth_login', 15, 60_000), (req, res) => {
     .prepare('SELECT id, password_hash FROM users WHERE email = ? AND is_demo = 0')
     .get(email) as { id: string; password_hash: string | null } | undefined;
 
-  if (!row || !row.password_hash || !verifyPassword(parsed.data.password, row.password_hash)) {
+  // verifyPassword always runs a full scrypt (against a dummy hash if needed) so response
+  // timing does not reveal whether an email is registered
+  const valid = await verifyPassword(parsed.data.password, row?.password_hash);
+  if (!row || !valid) {
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
@@ -389,7 +475,7 @@ app.post('/api/auth/login', rateLimit('auth_login', 15, 60_000), (req, res) => {
   const token = createSession(row.id);
   const user = loadUserAccount(row.id);
   res.json({ token, user });
-});
+}));
 
 app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
   if (req.sessionTokenHash) {
@@ -443,23 +529,22 @@ app.get('/api/auth/google/url', rateLimit('auth_google', 20, 60_000), (req, res)
   res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
 });
 
-app.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res) => {
+app.get(['/auth/google/callback', '/auth/google/callback/'], asyncHandler(async (req, res) => {
   const code = typeof req.query.code === 'string' ? req.query.code : '';
   const state = typeof req.query.state === 'string' ? req.query.state : '';
 
   if (!code || !state) {
-    res.status(400).send(renderPopupResultHtml({ type: 'GOOGLE_OAUTH_ERROR', error: 'Missing authorization parameters.' }, 'Authorization cancelled.'));
+    sendPopupResult(res, 400, { type: 'GOOGLE_OAUTH_ERROR', error: 'Google sign-in was cancelled.' }, 'Authorization cancelled.');
     return;
   }
 
+  // Atomically consume the CSRF state so it can be used exactly once
   const stateRow = db
-    .prepare('SELECT state, expires_at FROM oauth_states WHERE state = ? AND provider = ?')
-    .get(state, 'google') as { state: string; expires_at: number } | undefined;
-
-  db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
+    .prepare('DELETE FROM oauth_states WHERE state = ? AND provider = ? RETURNING expires_at')
+    .get(state, 'google') as { expires_at: number } | undefined;
 
   if (!stateRow || stateRow.expires_at < Date.now()) {
-    res.status(400).send(renderPopupResultHtml({ type: 'GOOGLE_OAUTH_ERROR', error: 'Expired or invalid OAuth state.' }, 'Session expired. Please retry sign-in.'));
+    sendPopupResult(res, 400, { type: 'GOOGLE_OAUTH_ERROR', error: 'Expired or invalid OAuth state.' }, 'Session expired. Please retry sign-in.');
     return;
   }
 
@@ -497,61 +582,79 @@ app.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res) =>
     }
 
     const gProfile = (await profileRes.json()) as {
-      id: string;
-      email: string;
+      id?: string;
+      email?: string;
+      verified_email?: boolean;
       name?: string;
     };
 
+    if (!gProfile.id || !gProfile.email) {
+      throw new Error('Google profile is missing an account id or email.');
+    }
+    // Only a verified Google email may be linked to (or create) an account with that address;
+    // otherwise anyone could claim an existing email/password account via an unverified Google login.
+    if (gProfile.verified_email !== true) {
+      sendPopupResult(
+        res,
+        403,
+        { type: 'GOOGLE_OAUTH_ERROR', error: 'Your Google email address is not verified. Please verify it with Google and try again.' },
+        'Google email not verified.'
+      );
+      return;
+    }
+
+    const googleSub = String(gProfile.id);
     const email = gProfile.email.toLowerCase();
-    let userRow = db
-      .prepare('SELECT id FROM users WHERE google_sub = ? OR email = ?')
-      .get(gProfile.id, email) as { id: string } | undefined;
+    const displayName = (gProfile.name || email.split('@')[0]).trim().slice(0, 60) || 'BreatheWise Member';
+
+    const bySub = db.prepare('SELECT id FROM users WHERE google_sub = ?').get(googleSub) as { id: string } | undefined;
+    const byEmail = bySub
+      ? undefined
+      : (db.prepare('SELECT id FROM users WHERE email = ? AND is_demo = 0').get(email) as { id: string } | undefined);
 
     let userId: string;
-    if (!userRow) {
+    if (bySub) {
+      userId = bySub.id;
+    } else if (byEmail) {
+      // Link Google to the existing (verified-email) account; keep the password login working too
+      userId = byEmail.id;
+      db.prepare('UPDATE users SET google_sub = ? WHERE id = ?').run(googleSub, userId);
+    } else {
       userId = crypto.randomUUID();
+      const newUserId = userId;
       const tx = db.transaction(() => {
         db.prepare(`
           INSERT INTO users (id, email, google_sub, display_name, anonymous_handle, auth_provider, is_demo)
           VALUES (?, ?, ?, ?, ?, 'google', 0)
-        `).run(userId, email, gProfile.id, gProfile.name || email.split('@')[0], generateAnonymousHandle());
+        `).run(newUserId, email, googleSub, displayName.length >= 2 ? displayName : 'BreatheWise Member', generateAnonymousHandle());
 
-        db.prepare('INSERT INTO user_profiles (user_id) VALUES (?)').run(userId);
+        db.prepare('INSERT INTO user_profiles (user_id) VALUES (?)').run(newUserId);
       });
       tx();
-    } else {
-      userId = userRow.id;
-      db.prepare('UPDATE users SET google_sub = ?, auth_provider = ? WHERE id = ?').run(
-        gProfile.id,
-        'google',
-        userId
-      );
     }
 
     const sessionToken = createSession(userId);
     const exchangeCode = createOneTimeExchangeCode(sessionToken);
 
-    res.send(
-      renderPopupResultHtml(
-        { type: 'GOOGLE_OAUTH_SUCCESS', exchangeCode },
-        'Google Sign-In successful. Returning to BreatheWise...'
-      )
+    sendPopupResult(
+      res,
+      200,
+      { type: 'GOOGLE_OAUTH_SUCCESS', exchangeCode },
+      'Google Sign-In successful. Returning to BreatheWise...'
     );
   } catch (err) {
     console.error('Google OAuth callback error:', err);
-    res
-      .status(500)
-      .send(
-        renderPopupResultHtml(
-          { type: 'GOOGLE_OAUTH_ERROR', error: 'Google sign-in could not be completed.' },
-          'Sign-in failed. You can close this window.'
-        )
-      );
+    sendPopupResult(
+      res,
+      500,
+      { type: 'GOOGLE_OAUTH_ERROR', error: 'Google sign-in could not be completed.' },
+      'Sign-in failed. You can close this window.'
+    );
   }
-});
+}));
 
 app.post('/api/auth/exchange', rateLimit('auth_exchange', 20, 60_000), (req, res) => {
-  const code = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode : '';
+  const code = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode.slice(0, 128) : '';
   if (!code) {
     res.status(400).json({ error: 'Missing exchange code.' });
     return;
@@ -718,7 +821,7 @@ function loadUserHealthProfile(userId: string): HealthConditionProfile {
 function loadUserHealthMemories(userId: string): HealthMemoryFact[] {
   const rows = db
     .prepare(
-      'SELECT id, category, fact, source, created_at FROM user_health_memories WHERE user_id = ? ORDER BY created_at DESC LIMIT 40'
+      'SELECT id, category, fact, source, created_at FROM user_health_memories WHERE user_id = ? ORDER BY created_at DESC LIMIT 100'
     )
     .all(userId) as Array<{
     id: string;
@@ -737,6 +840,18 @@ function loadUserHealthMemories(userId: string): HealthMemoryFact[] {
   }));
 }
 
+const MAX_HEALTH_MEMORIES = 100;
+
+function countUserHealthMemories(userId: string): number {
+  const row = db.prepare('SELECT COUNT(*) AS n FROM user_health_memories WHERE user_id = ?').get(userId) as { n: number };
+  return Number(row.n);
+}
+
+/** Only intentionally user-facing errors are echoed to clients; internal details stay in server logs. */
+function publicErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof UpstreamError ? err.message : fallback;
+}
+
 app.get('/api/privacy/export', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.authUser!.id;
   const user = loadUserAccount(userId);
@@ -751,16 +866,24 @@ app.get('/api/privacy/export', requireAuth, (req: AuthenticatedRequest, res) => 
     .all(userId);
   const activities = getUserFitnessActivities(userId);
   const chats = db
-    .prepare('SELECT role, content, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC')
+    .prepare('SELECT role, content, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC, rowid ASC')
     .all(userId);
   const healthProfile = loadUserHealthProfile(userId);
   const healthMemories = loadUserHealthMemories(userId);
+  const customChallenges = db
+    .prepare('SELECT title, description, category, difficulty, points, co2_saved_kg, pm25_impact_note, created_at FROM challenges WHERE created_by_user_id = ?')
+    .all(userId);
+  const fitnessConnections = db
+    .prepare('SELECT provider, athlete_name, last_synced_at, created_at FROM fitness_connections WHERE user_id = ?')
+    .all(userId);
 
   res.json({
     exportedAt: new Date().toISOString(),
     account: user,
     healthProfile,
     healthMemories,
+    customChallenges,
+    fitnessConnections,
     challengeHistory: completions,
     fitnessActivities: activities,
     advisorConversations: chats,
@@ -774,7 +897,13 @@ app.delete('/api/privacy/chat', requireAuth, (req: AuthenticatedRequest, res) =>
 
 app.delete('/api/privacy/account', requireAuth, (req: AuthenticatedRequest, res) => {
   const userId = req.authUser!.id;
-  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  const tx = db.transaction(() => {
+    // oauth_states has no FK to users, so clear pending authorizations explicitly
+    db.prepare('DELETE FROM oauth_states WHERE user_id = ?').run(userId);
+    // ON DELETE CASCADE removes sessions, profile, health data, chats, plans, workouts, tokens & challenges
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  });
+  tx();
   res.json({ ok: true });
 });
 
@@ -782,18 +911,21 @@ app.delete('/api/privacy/account', requireAuth, (req: AuthenticatedRequest, res)
 // LIVE AIR QUALITY & CITY SEARCH
 // ============================================================================
 
-app.get('/api/air-quality/cities', async (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q : '';
+app.get('/api/air-quality/cities', rateLimit('city_search', 60, 60_000), asyncHandler(async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : '';
   try {
     const cities = await searchCities(q);
     res.json({ cities });
   } catch (err) {
     console.error('City search error:', err);
-    res.json({ cities: WINTER_SMOG_PRESETS });
+    // Degrade gracefully: offer presets that match the query rather than failing the search box
+    const needle = q.trim().toLowerCase();
+    const matches = WINTER_SMOG_PRESETS.filter((c) => c.name.toLowerCase().includes(needle));
+    res.json({ cities: matches.length > 0 ? matches : WINTER_SMOG_PRESETS });
   }
-});
+}));
 
-app.get('/api/air-quality', async (req, res) => {
+app.get('/api/air-quality', rateLimit('air_quality', 60, 60_000), asyncHandler(async (req, res) => {
   const lat = Number(req.query.lat);
   const lon = Number(req.query.lon);
   const city = typeof req.query.city === 'string' && req.query.city.trim() ? req.query.city.trim().slice(0, 80) : 'New Delhi';
@@ -811,10 +943,22 @@ app.get('/api/air-quality', async (req, res) => {
     console.error('Air quality fetch failed:', err);
     res.status(502).json({ error: 'Live atmospheric feed temporarily unreachable. Please retry shortly.' });
   }
-});
+}));
+
+/** Loads live air quality for a user's saved location, mapping upstream failures to a friendly error. */
+async function loadAirQualityForAccount(account: UserAccount) {
+  try {
+    return await fetchAirQuality(account.profile.latitude, account.profile.longitude, account.profile.city);
+  } catch (err) {
+    console.error('Air quality fetch failed:', err);
+    throw new UpstreamError('Live air quality data is temporarily unavailable, so personalized guidance cannot be generated. Please retry shortly.');
+  }
+}
+
+class UpstreamError extends Error {}
 
 // ============================================================================
-// GENAI URBAN AIR QUALITY ASSISTANT (GEMINI 4 HYDROGEN)
+// GENAI URBAN AIR QUALITY ASSISTANT (GEMINI, WITH OFFLINE RULE-BASED FALLBACK)
 // ============================================================================
 
 app.get('/api/assistant/plan', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -841,7 +985,7 @@ app.get('/api/assistant/plan', requireAuth, (req: AuthenticatedRequest, res) => 
   }
 });
 
-app.post('/api/assistant/plan', requireAuth, rateLimit('ai_plan', 10, 60_000), async (req: AuthenticatedRequest, res) => {
+app.post('/api/assistant/plan', requireAuth, rateLimit('ai_plan', 10, 60_000, userRateKey), asyncHandler(async (req, res) => {
   try {
     const userId = req.authUser!.id;
     const account = loadUserAccount(userId);
@@ -850,11 +994,7 @@ app.post('/api/assistant/plan', requireAuth, rateLimit('ai_plan', 10, 60_000), a
       return;
     }
 
-    const airQuality = await fetchAirQuality(
-      account.profile.latitude,
-      account.profile.longitude,
-      account.profile.city
-    );
+    const airQuality = await loadAirQualityForAccount(account);
     const activities = account.privacy.fitnessDataOptIn ? getUserFitnessActivities(userId) : [];
     const healthProfile = loadUserHealthProfile(userId);
     const healthMemories = loadUserHealthMemories(userId);
@@ -883,14 +1023,21 @@ app.post('/api/assistant/plan', requireAuth, rateLimit('ai_plan', 10, 60_000), a
     });
   } catch (err) {
     console.error('AI Plan generation error:', err);
-    const msg = err instanceof Error ? err.message : 'Unable to generate AI plan right now.';
-    res.status(502).json({ error: msg });
+    res.status(502).json({ error: publicErrorMessage(err, 'Unable to generate a plan right now. Please retry shortly.') });
   }
-});
+}));
 
 app.get('/api/assistant/chat', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Most recent 40 messages, returned oldest-first for display
   const rows = db
-    .prepare('SELECT id, role, content, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC LIMIT 40')
+    .prepare(`
+      SELECT id, role, content, created_at FROM (
+        SELECT rowid AS rid, id, role, content, created_at FROM chat_messages
+        WHERE user_id = ?
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 40
+      ) ORDER BY created_at ASC, rid ASC
+    `)
     .all(req.authUser!.id) as Array<{ id: string; role: string; content: string; created_at: string }>;
 
   const messages: ChatMessage[] = rows.map((r) => ({
@@ -906,7 +1053,7 @@ const chatInputSchema = z.object({
   message: z.string().trim().min(2, 'Please type a question for the assistant.').max(1200),
 });
 
-app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), async (req: AuthenticatedRequest, res) => {
+app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000, userRateKey), asyncHandler(async (req, res) => {
   const parsed = chatInputSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid message.' });
@@ -922,7 +1069,7 @@ app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), a
     }
 
     const historyRows = db
-      .prepare('SELECT id, role, content, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 10')
+      .prepare('SELECT id, role, content, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 10')
       .all(userId) as Array<{ id: string; role: string; content: string; created_at: string }>;
 
     const history: ChatMessage[] = historyRows.reverse().map((r) => ({
@@ -932,16 +1079,12 @@ app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), a
       createdAt: r.created_at,
     }));
 
-    const airQuality = await fetchAirQuality(
-      account.profile.latitude,
-      account.profile.longitude,
-      account.profile.city
-    );
+    const airQuality = await loadAirQualityForAccount(account);
     const activities = account.privacy.fitnessDataOptIn ? getUserFitnessActivities(userId) : [];
     const healthProfile = loadUserHealthProfile(userId);
     const existingMemories = loadUserHealthMemories(userId);
 
-    const [replyText, extractedFacts] = await Promise.all([
+    const [reply, extractedFacts] = await Promise.all([
       generateAdvisorChatReply(
         parsed.data.message,
         history,
@@ -954,21 +1097,25 @@ app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), a
       extractHealthMemoriesFromMessage(parsed.data.message, existingMemories),
     ]);
 
+    // Both messages share a timestamp; insertion order (rowid) breaks the tie so the reply
+    // always sorts directly after its question, even for rapid consecutive messages.
+    const exchangeTime = new Date().toISOString();
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
       content: parsed.data.message,
-      createdAt: new Date().toISOString(),
+      createdAt: exchangeTime,
     };
     const assistantMsg: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'assistant',
-      content: replyText,
-      createdAt: new Date(Date.now() + 10).toISOString(),
+      content: reply.text,
+      createdAt: exchangeTime,
     };
 
     const newlyRemembered: HealthMemoryFact[] = [];
     const existingLower = new Set(existingMemories.map((m) => m.fact.toLowerCase()));
+    const memoryCount = countUserHealthMemories(userId);
 
     const tx = db.transaction(() => {
       db.prepare('INSERT INTO chat_messages (id, user_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)').run(
@@ -987,6 +1134,7 @@ app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), a
       );
 
       for (const item of extractedFacts) {
+        if (memoryCount + newlyRemembered.length >= MAX_HEALTH_MEMORIES) break;
         if (existingLower.has(item.fact.toLowerCase())) continue;
         existingLower.add(item.fact.toLowerCase());
         const mem: HealthMemoryFact = {
@@ -1004,13 +1152,12 @@ app.post('/api/assistant/chat', requireAuth, rateLimit('ai_chat', 20, 60_000), a
     });
     tx();
 
-    res.json({ userMessage: userMsg, assistantMessage: assistantMsg, newlyRemembered });
+    res.json({ userMessage: userMsg, assistantMessage: assistantMsg, newlyRemembered, engine: reply.engine });
   } catch (err) {
     console.error('AI Chat error:', err);
-    const msg = err instanceof Error ? err.message : 'Unable to reach AI advisor right now.';
-    res.status(502).json({ error: msg });
+    res.status(502).json({ error: publicErrorMessage(err, 'Unable to reach the advisor right now. Please retry shortly.') });
   }
-});
+}));
 
 // ============================================================================
 // PERSONALIZED HEALTH ADVISOR & PERSISTENT HEALTH MEMORY
@@ -1084,7 +1231,7 @@ const manualMemorySchema = z.object({
   fact: z.string().trim().min(4, 'Please enter at least 4 characters.').max(180),
 });
 
-app.post('/api/health-advisor/memories', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/health-advisor/memories', requireAuth, rateLimit('health_memory', 30, 60_000, userRateKey), (req: AuthenticatedRequest, res) => {
   const parsed = manualMemorySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid health note.' });
@@ -1092,6 +1239,17 @@ app.post('/api/health-advisor/memories', requireAuth, (req: AuthenticatedRequest
   }
 
   const userId = req.authUser!.id;
+  if (countUserHealthMemories(userId) >= MAX_HEALTH_MEMORIES) {
+    res.status(409).json({ error: `You can store up to ${MAX_HEALTH_MEMORIES} health notes. Delete an older one first.` });
+    return;
+  }
+  const duplicate = db
+    .prepare('SELECT 1 FROM user_health_memories WHERE user_id = ? AND lower(fact) = lower(?)')
+    .get(userId, parsed.data.fact);
+  if (duplicate) {
+    res.status(409).json({ error: 'BreatheWise already remembers this health detail.' });
+    return;
+  }
   const mem: HealthMemoryFact = {
     id: crypto.randomUUID(),
     category: parsed.data.category,
@@ -1119,7 +1277,7 @@ app.delete('/api/health-advisor/memories/:id', requireAuth, (req: AuthenticatedR
   res.json({ ok: true });
 });
 
-app.post('/api/health-advisor/recommendations', requireAuth, rateLimit('ai_health', 10, 60_000), async (req: AuthenticatedRequest, res) => {
+app.post('/api/health-advisor/recommendations', requireAuth, rateLimit('ai_health', 10, 60_000, userRateKey), asyncHandler(async (req, res) => {
   try {
     const userId = req.authUser!.id;
     const account = loadUserAccount(userId);
@@ -1128,11 +1286,7 @@ app.post('/api/health-advisor/recommendations', requireAuth, rateLimit('ai_healt
       return;
     }
 
-    const airQuality = await fetchAirQuality(
-      account.profile.latitude,
-      account.profile.longitude,
-      account.profile.city
-    );
+    const airQuality = await loadAirQualityForAccount(account);
     const healthProfile = loadUserHealthProfile(userId);
     const memories = loadUserHealthMemories(userId);
 
@@ -1158,10 +1312,9 @@ app.post('/api/health-advisor/recommendations', requireAuth, rateLimit('ai_healt
     });
   } catch (err) {
     console.error('Personalized health advice error:', err);
-    const msg = err instanceof Error ? err.message : 'Unable to generate personalized health advice right now.';
-    res.status(502).json({ error: msg });
+    res.status(502).json({ error: publicErrorMessage(err, 'Unable to generate personalized health advice right now. Please retry shortly.') });
   }
-});
+}));
 
 // ============================================================================
 // COMMUNITY CHALLENGES & LEADERBOARD
@@ -1217,7 +1370,9 @@ const createChallengeSchema = z.object({
   pm25ImpactNote: z.string().trim().min(6).max(240),
 });
 
-app.post('/api/challenges', requireAuth, (req: AuthenticatedRequest, res) => {
+const MAX_CUSTOM_CHALLENGES = 30;
+
+app.post('/api/challenges', requireAuth, rateLimit('challenge_create', 20, 60_000, userRateKey), (req: AuthenticatedRequest, res) => {
   const parsed = createChallengeSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid challenge fields.' });
@@ -1225,6 +1380,13 @@ app.post('/api/challenges', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 
   const userId = req.authUser!.id;
+  const owned = db
+    .prepare('SELECT COUNT(*) AS n FROM challenges WHERE created_by_user_id = ?')
+    .get(userId) as { n: number };
+  if (Number(owned.n) >= MAX_CUSTOM_CHALLENGES) {
+    res.status(409).json({ error: `You can keep up to ${MAX_CUSTOM_CHALLENGES} custom challenges. Remove one to add another.` });
+    return;
+  }
   const id = `custom-${crypto.randomUUID()}`;
   const d = parsed.data;
 
@@ -1245,7 +1407,18 @@ app.post('/api/challenges', requireAuth, (req: AuthenticatedRequest, res) => {
   });
 });
 
-app.post('/api/challenges/:id/complete', requireAuth, (req: AuthenticatedRequest, res) => {
+app.delete('/api/challenges/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const result = db
+    .prepare('DELETE FROM challenges WHERE id = ? AND created_by_user_id = ?')
+    .run(req.params.id, req.authUser!.id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Custom challenge not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/challenges/:id/complete', requireAuth, rateLimit('challenge_complete', 60, 60_000, userRateKey), (req: AuthenticatedRequest, res) => {
   const userId = req.authUser!.id;
   const challengeId = req.params.id;
   const today = getTodayIsoDate();
@@ -1264,30 +1437,28 @@ app.post('/api/challenges/:id/complete', requireAuth, (req: AuthenticatedRequest
     return;
   }
 
-  const already = db
-    .prepare('SELECT id FROM challenge_completions WHERE user_id = ? AND challenge_id = ? AND completion_date = ?')
-    .get(userId, challengeId, today);
-
-  if (already) {
-    res.status(409).json({ error: 'You have already logged this challenge today.' });
-    return;
-  }
-
-  const tx = db.transaction(() => {
-    db.prepare(`
-      INSERT INTO challenge_completions (id, user_id, challenge_id, completion_date, points_awarded, co2_saved_kg)
+  // The insert + point award run in one transaction; the UNIQUE(user, challenge, date) constraint
+  // makes double-submits (e.g. two quick clicks) award points at most once per day.
+  const tx = db.transaction((): boolean => {
+    const inserted = db.prepare(`
+      INSERT OR IGNORE INTO challenge_completions (id, user_id, challenge_id, completion_date, points_awarded, co2_saved_kg)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(crypto.randomUUID(), userId, challengeId, today, challenge.points, challenge.co2_saved_kg);
+    if (inserted.changes === 0) return false;
 
     const userRow = db
       .prepare('SELECT streak_days, last_completion_date FROM users WHERE id = ?')
       .get(userId) as { streak_days: number; last_completion_date: string | null };
 
-    let nextStreak = userRow.streak_days;
-    if (userRow.last_completion_date === yesterday) {
-      nextStreak += 1;
-    } else if (userRow.last_completion_date !== today) {
-      nextStreak = Math.max(1, nextStreak);
+    let nextStreak: number;
+    if (userRow.last_completion_date === today) {
+      nextStreak = Math.max(1, userRow.streak_days); // another action on the same day keeps the streak
+    } else if (userRow.last_completion_date === yesterday) {
+      nextStreak = userRow.streak_days + 1; // consecutive day
+    } else if (userRow.last_completion_date === null) {
+      nextStreak = Math.max(1, userRow.streak_days); // first ever action (keeps any seeded streak)
+    } else {
+      nextStreak = 1; // a day was missed: streak restarts
     }
 
     db.prepare(`
@@ -1299,8 +1470,13 @@ app.post('/api/challenges/:id/complete', requireAuth, (req: AuthenticatedRequest
         last_completion_date = ?
       WHERE id = ?
     `).run(challenge.points, challenge.co2_saved_kg, nextStreak, today, userId);
+    return true;
   });
-  tx();
+
+  if (!tx()) {
+    res.status(409).json({ error: 'You have already logged this challenge today.' });
+    return;
+  }
 
   res.json({
     user: loadUserAccount(userId),
@@ -1323,7 +1499,7 @@ app.get('/api/leaderboard', requireAuth, (req: AuthenticatedRequest, res) => {
     .prepare(`
       SELECT
         u.id, u.display_name, u.anonymous_handle, u.points, u.co2_saved_kg,
-        u.completed_challenges_count, u.streak_days,
+        u.completed_challenges_count, u.streak_days, u.last_completion_date,
         p.neighborhood, p.city, p.anonymous_mode, p.leaderboard_opt_in
       FROM users u
       JOIN user_profiles p ON p.user_id = u.id
@@ -1338,9 +1514,9 @@ app.get('/api/leaderboard', requireAuth, (req: AuthenticatedRequest, res) => {
   const combined: Array<Omit<LeaderboardEntry, 'rank'>> = [];
 
   for (const u of realUsers) {
+    // Users who opted out never appear (not even to themselves); demo users only see themselves
+    if (!u.leaderboard_opt_in) continue;
     const isSelf = String(u.id) === userId;
-    if (!isSelf && !Boolean(u.leaderboard_opt_in)) continue;
-    if (isSelf && !Boolean(u.leaderboard_opt_in)) continue;
 
     const isAnon = Boolean(u.anonymous_mode);
     combined.push({
@@ -1350,7 +1526,7 @@ app.get('/api/leaderboard', requireAuth, (req: AuthenticatedRequest, res) => {
       points: Number(u.points),
       co2SavedKg: Number(Number(u.co2_saved_kg).toFixed(1)),
       completedChallenges: Number(u.completed_challenges_count),
-      streakDays: Number(u.streak_days),
+      streakDays: effectiveStreak(u.streak_days, u.last_completion_date),
       isCurrentUser: isSelf,
       isAnonymous: isAnon,
     });
@@ -1430,7 +1606,7 @@ app.get('/api/fitness/status', requireAuth, (req: AuthenticatedRequest, res) => 
   res.json({ connections, activities });
 });
 
-app.get('/api/fitness/:provider/url', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/fitness/:provider/url', requireAuth, rateLimit('fitness_oauth', 20, 60_000, userRateKey), (req: AuthenticatedRequest, res) => {
   const provider = req.params.provider;
   if (provider !== 'strava' && provider !== 'fitbit') {
     res.status(400).json({ error: 'Unsupported fitness provider.' });
@@ -1451,6 +1627,7 @@ app.get('/api/fitness/:provider/url', requireAuth, (req: AuthenticatedRequest, r
       return;
     }
 
+    db.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(Date.now());
     db.prepare('INSERT INTO oauth_states (state, provider, user_id, expires_at) VALUES (?, ?, ?, ?)').run(
       state,
       'strava',
@@ -1481,6 +1658,7 @@ app.get('/api/fitness/:provider/url', requireAuth, (req: AuthenticatedRequest, r
     return;
   }
 
+  db.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(Date.now());
   db.prepare('INSERT INTO oauth_states (state, provider, user_id, expires_at) VALUES (?, ?, ?, ?)').run(
     state,
     'fitbit',
@@ -1498,28 +1676,31 @@ app.get('/api/fitness/:provider/url', requireAuth, (req: AuthenticatedRequest, r
   res.json({ url: `https://www.fitbit.com/oauth2/authorize?${params.toString()}` });
 });
 
-app.get(['/auth/fitness/:provider/callback', '/auth/fitness/:provider/callback/'], async (req, res) => {
+app.get(['/auth/fitness/:provider/callback', '/auth/fitness/:provider/callback/'], asyncHandler(async (req, res) => {
   const provider = req.params.provider;
   const code = typeof req.query.code === 'string' ? req.query.code : '';
   const state = typeof req.query.state === 'string' ? req.query.state : '';
 
   if ((provider !== 'strava' && provider !== 'fitbit') || !code || !state) {
-    res.status(400).send(renderPopupResultHtml({ type: 'FITNESS_OAUTH_ERROR', error: 'Invalid callback parameters.' }, 'Connection cancelled.'));
+    sendPopupResult(res, 400, { type: 'FITNESS_OAUTH_ERROR', error: 'The fitness app connection was cancelled.' }, 'Connection cancelled.');
     return;
   }
 
   const stateRow = db
-    .prepare('SELECT user_id, expires_at FROM oauth_states WHERE state = ? AND provider = ?')
+    .prepare('DELETE FROM oauth_states WHERE state = ? AND provider = ? RETURNING user_id, expires_at')
     .get(state, provider) as { user_id: string | null; expires_at: number } | undefined;
 
-  db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
-
   if (!stateRow || !stateRow.user_id || stateRow.expires_at < Date.now()) {
-    res.status(400).send(renderPopupResultHtml({ type: 'FITNESS_OAUTH_ERROR', error: 'Expired authorization state.' }, 'Authorization expired.'));
+    sendPopupResult(res, 400, { type: 'FITNESS_OAUTH_ERROR', error: 'Expired authorization state.' }, 'Authorization expired.');
     return;
   }
 
   const userId = stateRow.user_id;
+  const userExists = db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId);
+  if (!userExists) {
+    sendPopupResult(res, 400, { type: 'FITNESS_OAUTH_ERROR', error: 'Account no longer exists.' }, 'Authorization expired.');
+    return;
+  }
   const redirectUri = `${getAppUrl(req)}/auth/fitness/${provider}/callback`;
 
   try {
@@ -1535,14 +1716,15 @@ app.get(['/auth/fitness/:provider/callback', '/auth/fitness/:provider/callback/'
         }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!tokenRes.ok) throw new Error('Strava token exchange failed.');
+      if (!tokenRes.ok) throw new Error(`Strava token exchange failed (${tokenRes.status}).`);
       const json = (await tokenRes.json()) as {
-        access_token: string;
+        access_token?: string;
         refresh_token?: string;
         expires_at?: number;
         athlete?: { firstname?: string; lastname?: string };
       };
-      const athleteName = [json.athlete?.firstname, json.athlete?.lastname].filter(Boolean).join(' ') || 'Strava Athlete';
+      if (!json.access_token) throw new Error('Strava did not return an access token.');
+      const athleteName = ([json.athlete?.firstname, json.athlete?.lastname].filter(Boolean).join(' ') || 'Strava Athlete').slice(0, 80);
 
       db.prepare(`
         INSERT INTO fitness_connections (id, user_id, provider, athlete_name, access_token_enc, refresh_token_enc, token_expires_at, last_synced_at)
@@ -1576,13 +1758,14 @@ app.get(['/auth/fitness/:provider/callback', '/auth/fitness/:provider/callback/'
         }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!tokenRes.ok) throw new Error('Fitbit token exchange failed.');
+      if (!tokenRes.ok) throw new Error(`Fitbit token exchange failed (${tokenRes.status}).`);
       const json = (await tokenRes.json()) as {
-        access_token: string;
+        access_token?: string;
         refresh_token?: string;
         expires_in?: number;
         user_id?: string;
       };
+      if (!json.access_token) throw new Error('Fitbit did not return an access token.');
 
       db.prepare(`
         INSERT INTO fitness_connections (id, user_id, provider, athlete_name, access_token_enc, refresh_token_enc, token_expires_at, last_synced_at)
@@ -1596,33 +1779,122 @@ app.get(['/auth/fitness/:provider/callback', '/auth/fitness/:provider/callback/'
       `).run(
         crypto.randomUUID(),
         userId,
-        json.user_id ? `Fitbit (${json.user_id})` : 'Fitbit Account',
+        json.user_id ? `Fitbit (${String(json.user_id).slice(0, 40)})` : 'Fitbit Account',
         encryptSecret(json.access_token),
         json.refresh_token ? encryptSecret(json.refresh_token) : null,
         json.expires_in ? Date.now() + json.expires_in * 1000 : null
       );
     }
 
-    res.send(
-      renderPopupResultHtml(
-        { type: 'FITNESS_OAUTH_SUCCESS', provider },
-        `${provider.toUpperCase()} connected securely. Returning to BreatheWise...`
-      )
+    sendPopupResult(
+      res,
+      200,
+      { type: 'FITNESS_OAUTH_SUCCESS', provider },
+      `${provider === 'strava' ? 'Strava' : 'Fitbit'} connected securely. Returning to BreatheWise...`
     );
   } catch (err) {
     console.error(`Fitness OAuth error (${provider}):`, err);
-    res
-      .status(500)
-      .send(
-        renderPopupResultHtml(
-          { type: 'FITNESS_OAUTH_ERROR', provider, error: 'Unable to complete device connection.' },
-          'Connection failed. Please close this window and retry.'
-        )
-      );
+    sendPopupResult(
+      res,
+      500,
+      { type: 'FITNESS_OAUTH_ERROR', provider, error: 'Unable to complete device connection.' },
+      'Connection failed. Please close this window and retry.'
+    );
   }
-});
+}));
 
-app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+/** Thrown when a provider rejects stored credentials; the user must reconnect. */
+class ReconnectRequiredError extends UpstreamError {}
+
+/**
+ * Returns a valid access token for the user's provider connection, transparently refreshing
+ * it (and persisting the rotated tokens) when it is expired or about to expire.
+ */
+async function getValidProviderAccessToken(userId: string, provider: 'strava' | 'fitbit'): Promise<string> {
+  const conn = db
+    .prepare('SELECT access_token_enc, refresh_token_enc, token_expires_at FROM fitness_connections WHERE user_id = ? AND provider = ?')
+    .get(userId, provider) as
+    | { access_token_enc: string; refresh_token_enc: string | null; token_expires_at: number | null }
+    | undefined;
+  if (!conn) {
+    throw new UpstreamError(`No active ${provider} connection found for your account.`);
+  }
+
+  const label = provider === 'strava' ? 'Strava' : 'Fitbit';
+  const accessToken = tryDecryptSecret(conn.access_token_enc);
+  const stillValid = conn.token_expires_at === null || conn.token_expires_at > Date.now() + 60_000;
+  if (accessToken && stillValid) return accessToken;
+
+  const refreshToken = tryDecryptSecret(conn.refresh_token_enc);
+  if (!refreshToken) {
+    throw new ReconnectRequiredError(`Your ${label} authorization has expired. Please disconnect and reconnect ${label}.`);
+  }
+
+  let tokenRes: globalThis.Response;
+  if (provider === 'strava') {
+    tokenRes = await fetch('https://www.strava.com/oauth/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: process.env.STRAVA_CLIENT_ID,
+        client_secret: process.env.STRAVA_CLIENT_SECRET,
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } else {
+    const basic = Buffer.from(`${process.env.FITBIT_CLIENT_ID}:${process.env.FITBIT_CLIENT_SECRET}`).toString('base64');
+    tokenRes = await fetch('https://api.fitbit.com/oauth2/token', {
+      method: 'POST',
+      headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  }
+
+  if (!tokenRes.ok) {
+    throw new ReconnectRequiredError(`${label} rejected the stored authorization (${tokenRes.status}). Please reconnect ${label}.`);
+  }
+  const json = (await tokenRes.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_at?: number;
+    expires_in?: number;
+  };
+  if (!json.access_token) {
+    throw new ReconnectRequiredError(`${label} did not return a new access token. Please reconnect ${label}.`);
+  }
+
+  const expiresAt = json.expires_at
+    ? json.expires_at * 1000
+    : json.expires_in
+    ? Date.now() + json.expires_in * 1000
+    : null;
+  db.prepare(`
+    UPDATE fitness_connections
+    SET access_token_enc = ?, refresh_token_enc = COALESCE(?, refresh_token_enc), token_expires_at = ?
+    WHERE user_id = ? AND provider = ?
+  `).run(
+    encryptSecret(json.access_token),
+    json.refresh_token ? encryptSecret(json.refresh_token) : null,
+    expiresAt,
+    userId,
+    provider
+  );
+  return json.access_token;
+}
+
+/** Normalizes provider timestamps to ISO-8601 UTC so activity ordering is consistent. */
+function normalizeTimestamp(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') {
+    const t = new Date(value).getTime();
+    if (Number.isFinite(t)) return new Date(t).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+app.post('/api/fitness/:provider/sync', requireAuth, rateLimit('fitness_sync', 10, 60_000, userRateKey), asyncHandler(async (req, res) => {
   const provider = req.params.provider;
   if (provider !== 'strava' && provider !== 'fitbit') {
     res.status(400).json({ error: 'Unsupported provider.' });
@@ -1630,21 +1902,31 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
   }
 
   const userId = req.authUser!.id;
-  const conn = db
-    .prepare('SELECT access_token_enc FROM fitness_connections WHERE user_id = ? AND provider = ?')
-    .get(userId, provider) as { access_token_enc: string } | undefined;
+  const hasConnection = db
+    .prepare('SELECT 1 FROM fitness_connections WHERE user_id = ? AND provider = ?')
+    .get(userId, provider);
 
-  if (!conn) {
+  if (!hasConnection) {
     res.status(404).json({ error: `No active ${provider} connection found for your account.` });
     return;
   }
 
   try {
-    const accessToken = decryptSecret(conn.access_token_enc);
-    const account = loadUserAccount(userId)!;
-    const aq = await fetchAirQuality(account.profile.latitude, account.profile.longitude, account.profile.city);
-    const pm25 = aq.current.pm25;
+    const accessToken = await getValidProviderAccessToken(userId, provider);
+    const account = loadUserAccount(userId);
+    if (!account) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    let pm25 = 42;
+    try {
+      const aq = await fetchAirQuality(account.profile.latitude, account.profile.longitude, account.profile.city);
+      pm25 = aq.current.pm25;
+    } catch {
+      // Keep a conservative PM2.5 estimate if the air quality feed is briefly unreachable
+    }
     let importedCount = 0;
+    const existsStmt = db.prepare('SELECT 1 FROM fitness_activities WHERE user_id = ? AND external_id = ?');
 
     if (provider === 'strava') {
       const apiRes = await fetch('https://www.strava.com/api/v3/athlete/activities?per_page=10', {
@@ -1652,27 +1934,27 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
         signal: AbortSignal.timeout(10_000),
       });
       if (!apiRes.ok) {
-        throw new Error(`Strava API returned ${apiRes.status}. Please reconnect your Strava account.`);
+        throw new UpstreamError(`Strava API returned ${apiRes.status}. Please reconnect your Strava account.`);
       }
-      const items = (await apiRes.json()) as Array<{
+      const rawItems = (await apiRes.json()) as unknown;
+      const items = (Array.isArray(rawItems) ? rawItems : []) as Array<{
         id: number;
-        name: string;
-        type: string;
-        moving_time: number;
-        distance: number;
+        name?: string;
+        type?: string;
+        moving_time?: number;
+        distance?: number;
         average_heartrate?: number;
         trainer?: boolean;
-        start_date: string;
+        start_date?: string;
       }>;
 
+      const insertAll = db.transaction(() => {
       for (const act of items) {
+        if (act?.id === undefined || act?.id === null) continue;
         const extId = `strava_${act.id}`;
-        const exists = db
-          .prepare('SELECT id FROM fitness_activities WHERE user_id = ? AND external_id = ?')
-          .get(userId, extId);
-        if (exists) continue;
+        if (existsStmt.get(userId, extId)) continue;
 
-        const durationMin = Math.max(1, Math.round((act.moving_time || 600) / 60));
+        const durationMin = Math.min(1440, Math.max(1, Math.round((act.moving_time || 600) / 60)));
         const distanceKm = Number(((act.distance || 0) / 1000).toFixed(2));
         const avgHr = act.average_heartrate ? Math.round(act.average_heartrate) : null;
         const outdoor = !act.trainer && !/indoor|treadmill|yoga/i.test(act.type || '');
@@ -1688,19 +1970,21 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
           crypto.randomUUID(),
           userId,
           extId,
-          act.name.slice(0, 100),
+          (act.name || 'Strava Activity').slice(0, 100),
           (act.type || 'Workout').slice(0, 40),
           durationMin,
           distanceKm,
           avgHr,
           outdoor ? 1 : 0,
-          act.start_date || new Date().toISOString(),
+          normalizeTimestamp(act.start_date),
           pm25,
           load.index,
           load.note
         );
         importedCount += 1;
       }
+      });
+      insertAll();
     } else {
       const apiRes = await fetch(
         'https://api.fitbit.com/1/user/-/activities/list.json?beforeDate=2030-01-01&sort=desc&limit=10&offset=0',
@@ -1710,28 +1994,30 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
         }
       );
       if (!apiRes.ok) {
-        throw new Error(`Fitbit API returned ${apiRes.status}. Please reconnect your Fitbit account.`);
+        throw new UpstreamError(`Fitbit API returned ${apiRes.status}. Please reconnect your Fitbit account.`);
       }
       const json = (await apiRes.json()) as {
         activities?: Array<{
           logId: number;
-          activityName: string;
-          activeDuration: number;
+          activityName?: string;
+          activeDuration?: number;
           distance?: number;
+          distanceUnit?: string;
           averageHeartRate?: number;
-          startTime: string;
+          startTime?: string;
         }>;
       };
 
-      for (const act of json.activities || []) {
+      const insertAll = db.transaction(() => {
+      for (const act of Array.isArray(json.activities) ? json.activities : []) {
+        if (act?.logId === undefined || act?.logId === null) continue;
         const extId = `fitbit_${act.logId}`;
-        const exists = db
-          .prepare('SELECT id FROM fitness_activities WHERE user_id = ? AND external_id = ?')
-          .get(userId, extId);
-        if (exists) continue;
+        if (existsStmt.get(userId, extId)) continue;
 
-        const durationMin = Math.max(1, Math.round((act.activeDuration || 600_000) / 60_000));
-        const distanceKm = Number((act.distance || 0).toFixed(2));
+        const durationMin = Math.min(1440, Math.max(1, Math.round((act.activeDuration || 600_000) / 60_000)));
+        // Fitbit reports distance in the account's unit system (km by default, miles for en_US)
+        const rawDistance = Number(act.distance) || 0;
+        const distanceKm = Number((act.distanceUnit === 'Mile' ? rawDistance * 1.609344 : rawDistance).toFixed(2));
         const avgHr = act.averageHeartRate ? Math.round(act.averageHeartRate) : null;
         const outdoor = !/indoor|treadmill|yoga|weights|elliptical/i.test(act.activityName || '');
         const load = computeRespiratoryLoad(pm25, outdoor, durationMin, avgHr);
@@ -1752,13 +2038,15 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
           distanceKm,
           avgHr,
           outdoor ? 1 : 0,
-          act.startTime || new Date().toISOString(),
+          normalizeTimestamp(act.startTime),
           pm25,
           load.index,
           load.note
         );
         importedCount += 1;
       }
+      });
+      insertAll();
     }
 
     db.prepare(`UPDATE fitness_connections SET last_synced_at = datetime('now') WHERE user_id = ? AND provider = ?`).run(
@@ -1769,9 +2057,9 @@ app.post('/api/fitness/:provider/sync', requireAuth, async (req: AuthenticatedRe
     res.json({ importedCount, activities: getUserFitnessActivities(userId) });
   } catch (err) {
     console.error(`Fitness sync failed (${provider}):`, err);
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to sync fitness data.' });
+    res.status(502).json({ error: publicErrorMessage(err, 'Unable to sync fitness data right now. Please retry shortly.') });
   }
-});
+}));
 
 app.delete('/api/fitness/:provider', requireAuth, (req: AuthenticatedRequest, res) => {
   const provider = req.params.provider;
@@ -1791,10 +2079,15 @@ const importActivitySchema = z.object({
   distanceKm: z.number().min(0).max(250),
   avgHeartRate: z.number().int().min(40).max(230).nullable(),
   outdoor: z.boolean(),
-  recordedAt: z.string().datetime().optional(),
+  recordedAt: z
+    .string()
+    .max(64)
+    .refine((v) => Number.isFinite(Date.parse(v)), 'Workout date is not a valid date.')
+    .refine((v) => Date.parse(v) <= Date.now() + 24 * 3600_000, 'Workout date cannot be in the future.')
+    .optional(),
 });
 
-app.post('/api/fitness/import', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/fitness/import', requireAuth, rateLimit('fitness_import', 60, 60_000, userRateKey), asyncHandler(async (req, res) => {
   const parsed = importActivitySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid workout entry.' });
@@ -1819,7 +2112,7 @@ app.post('/api/fitness/import', requireAuth, async (req: AuthenticatedRequest, r
   const d = parsed.data;
   const load = computeRespiratoryLoad(pm25, d.outdoor, d.durationMin, d.avgHeartRate);
   const id = crypto.randomUUID();
-  const recordedAt = d.recordedAt || new Date().toISOString();
+  const recordedAt = normalizeTimestamp(d.recordedAt || Date.now());
 
   db.prepare(`
     INSERT INTO fitness_activities (
@@ -1843,7 +2136,7 @@ app.post('/api/fitness/import', requireAuth, async (req: AuthenticatedRequest, r
   );
 
   res.status(201).json({ activities: getUserFitnessActivities(userId) });
-});
+}));
 
 app.delete('/api/fitness/activities/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const result = db
@@ -1862,16 +2155,35 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
 
-// Global error handler
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('Unhandled server error:', err);
-  res.status(500).json({ error: 'Internal server error.' });
-});
+function registerErrorHandler(): void {
+  // Global error handler (registered last so it also covers static/Vite middleware)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      err && typeof err === 'object' && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    if (status >= 500) {
+      console.error('Unhandled server error:', err);
+    }
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    // body-parser errors (malformed JSON, payload too large) carry a 4xx status
+    const message =
+      status === 400 ? 'Malformed request body.' : status === 413 ? 'Request body is too large.' : status < 500 ? 'Invalid request.' : 'Internal server error.';
+    if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
+      res.status(status).json({ error: message });
+    } else {
+      res.status(status).type('text').send(message);
+    }
+  });
+}
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
-
-  if (!isProd) {
+  if (!IS_PROD) {
+    // Vite is a dev-only dependency path: import lazily so production never loads it
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1879,20 +2191,71 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const indexFile = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexFile)) {
+      console.warn('[startup] dist/index.html not found. Run "npm run build" before starting in production.');
+    }
+    app.use((_req, res, next) => {
+      res.setHeader('Content-Security-Policy', PROD_CSP);
+      next();
+    });
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          // Fingerprinted bundles are immutable; everything else revalidates
+          if (filePath.includes(`${path.sep}assets${path.sep}`) && !filePath.includes(`${path.sep}src${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexFile);
       } else {
-        res.status(404).send('Build output not found.');
+        res.status(503).type('text').send('Build output not found. Run "npm run build" first.');
       }
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`BreatheWise server listening on http://0.0.0.0:${PORT}`);
+  registerErrorHandler();
+
+  // Hourly housekeeping: expired sessions/OAuth state, stale sandbox users, old cached AI output
+  const cleanupTimer = setInterval(() => {
+    try {
+      cleanupStaleData();
+    } catch (err) {
+      console.error('Periodic cleanup failed:', err);
+    }
+  }, 60 * 60 * 1000);
+  cleanupTimer.unref();
+
+  const host = process.env.HOST || '0.0.0.0';
+  const server = app.listen(PORT, host, () => {
+    console.log(`BreatheWise server listening on http://${host}:${PORT} (${IS_PROD ? 'production' : 'development'})`);
+    if (!isAiConfigured()) {
+      console.log('GEMINI_API_KEY is not set: AI features will use the built-in offline advisor.');
+    }
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`${signal} received, shutting down gracefully...`);
+    server.close(() => {
+      try {
+        db.close();
+      } catch {
+        // already closed
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

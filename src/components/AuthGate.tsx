@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ArrowRight,
@@ -13,16 +13,17 @@ import {
   UserCheck,
   Wind,
 } from 'lucide-react';
-import { api, ApiError, setAuthToken } from '../lib/api';
+import { api, ApiError, isTrustedWindowMessage, setAuthToken } from '../lib/api';
 import type { AuthConfigStatus, UserAccount } from '../types';
 
 interface AuthGateProps {
   theme: 'light' | 'dark';
+  notice?: string | null;
   onToggleTheme: () => void;
   onAuthenticated: (token: string, user: UserAccount) => void;
 }
 
-export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProps) {
+export function AuthGate({ theme, notice, onToggleTheme, onAuthenticated }: AuthGateProps) {
   const [mode, setMode] = useState<'signin' | 'register'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -35,6 +36,17 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
   const [showGoogleGuide, setShowGoogleGuide] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const popupRef = useRef<Window | null>(null);
+  const popupWatchRef = useRef<number | null>(null);
+
+  const stopPopupWatch = () => {
+    if (popupWatchRef.current !== null) {
+      window.clearInterval(popupWatchRef.current);
+      popupWatchRef.current = null;
+    }
+  };
+
+  useEffect(() => stopPopupWatch, []);
 
   useEffect(() => {
     api
@@ -47,16 +59,13 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
 
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
-      const origin = event.origin;
-      if (
-        !origin.endsWith('.run.app') &&
-        !origin.includes('localhost') &&
-        origin !== window.location.origin
-      ) {
-        return;
-      }
+      // Only our own OAuth popup (same origin) may deliver sign-in results
+      if (!isTrustedWindowMessage(event)) return;
+      if (popupRef.current && event.source && event.source !== popupRef.current) return;
 
       if (event.data?.type === 'GOOGLE_OAUTH_SUCCESS' && typeof event.data.exchangeCode === 'string') {
+        stopPopupWatch();
+        popupRef.current = null;
         setLoading('google');
         setError(null);
         try {
@@ -71,8 +80,12 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
           setLoading(null);
         }
       } else if (event.data?.type === 'GOOGLE_OAUTH_ERROR') {
+        stopPopupWatch();
+        popupRef.current = null;
         setLoading(null);
-        setError(event.data.error || 'Google Sign-In was cancelled or failed.');
+        setError(
+          typeof event.data.error === 'string' ? event.data.error : 'Google Sign-In was cancelled or failed.'
+        );
       }
     };
 
@@ -107,7 +120,18 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
       if (!popup) {
         setLoading(null);
         setError('Popup was blocked by your browser. Please allow popups for Google Sign-In.');
+        return;
       }
+      popupRef.current = popup;
+      stopPopupWatch();
+      // Reset the button if the user closes the popup without finishing sign-in
+      popupWatchRef.current = window.setInterval(() => {
+        if (popup.closed) {
+          stopPopupWatch();
+          if (popupRef.current === popup) popupRef.current = null;
+          setLoading((current) => (current === 'google' ? null : current));
+        }
+      }, 700);
     } catch (err) {
       setLoading(null);
       if (err instanceof ApiError && err.status === 503) {
@@ -372,6 +396,15 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
             </button>
           </div>
 
+          {notice && !error && (
+            <div
+              role="status"
+              className="mb-4 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300"
+            >
+              {notice}
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -393,6 +426,7 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
                     required
                     minLength={2}
                     maxLength={60}
+                    autoComplete="name"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="Priya Sharma"
@@ -424,6 +458,7 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
                 type="email"
                 required
                 autoComplete="email"
+                maxLength={160}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="name@example.com"
@@ -440,6 +475,7 @@ export function AuthGate({ theme, onToggleTheme, onAuthenticated }: AuthGateProp
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={mode === 'register' ? 8 : 1}
+                  maxLength={128}
                   autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
