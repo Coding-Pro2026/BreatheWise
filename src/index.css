@@ -1,0 +1,99 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --accent-primary: #0d9488;
+  --accent-hover: #0f766e;
+  --accent-soft: #ccfbf1;
+  --accent-strong: #115e59;
+  --accent-ring: rgba(13, 148, 136, 0.35);
+}
+
+.dark {
+  --accent-primary: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.16);
+  --accent-strong: #5eead4;
+  --accent-ring: rgba(45, 212, 191, 0.35);
+}
+
+[data-accent="nordic"] {
+  --accent-primary: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #dbeafe;
+  --accent-strong: #1e40af;
+  --accent-ring: rgba(37, 99, 235, 0.35);
+}
+.dark[data-accent="nordic"] {
+  --accent-primary: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-strong: #93c5fd;
+  --accent-ring: rgba(96, 165, 250, 0.35);
+}
+
+[data-accent="pine"] {
+  --accent-primary: #15803d;
+  --accent-hover: #166534;
+  --accent-soft: #dcfce7;
+  --accent-strong: #14532d;
+  --accent-ring: rgba(21, 128, 61, 0.35);
+}
+.dark[data-accent="pine"] {
+  --accent-primary: #22c55e;
+  --accent-hover: #4ade80;
+  --accent-soft: rgba(34, 197, 94, 0.16);
+  --accent-strong: #86efac;
+  --accent-ring: rgba(74, 222, 128, 0.35);
+}
+
+[data-accent="amber"] {
+  --accent-primary: #b45309;
+  --accent-hover: #92400e;
+  --accent-soft: #fef3c7;
+  --accent-strong: #78350f;
+  --accent-ring: rgba(180, 83, 9, 0.35);
+}
+.dark[data-accent="amber"] {
+  --accent-primary: #f59e0b;
+  --accent-hover: #fbbf24;
+  --accent-soft: rgba(245, 158, 11, 0.16);
+  --accent-strong: #fcd34d;
+  --accent-ring: rgba(251, 191, 36, 0.35);
+}
+
+html {
+  font-family: var(--font-sans);
+  scroll-behavior: smooth;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}

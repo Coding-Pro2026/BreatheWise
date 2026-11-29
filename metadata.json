@@ -1,0 +1,6 @@
+{
+  "name": "BreatheWise — Urban Air Quality Assistant",
+  "description": "GenAI-powered urban air quality assistant for families and communities navigating winter smog, with personalized low-emission routines, indoor air hacks, community challenges, fitness sync, and privacy-first controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
