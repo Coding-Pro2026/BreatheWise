@@ -1,12 +1,14 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Download, Moon, ShieldCheck, Sun, Trash2, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, Download, Moon, ShieldCheck, Sun, Trash2, Upload, X } from 'lucide-react';
 import { api } from '../lib/api';
+import { isStoragePersistent } from '../lib/storage';
 import type { AccentTheme, PrivacySettings, UserAccount, WorkspacePreferences } from '../types';
 
 interface PrivacySettingsViewProps {
   user: UserAccount;
   onUserUpdated: (user: UserAccount) => void;
-  onAccountDeleted: () => void;
+  onDataErased: (keysRemoved: boolean) => void;
+  onRestored: (user: UserAccount) => void;
 }
 
 const ACCENTS: Array<{ id: AccentTheme; label: string; swatch: string }> = [
@@ -19,7 +21,8 @@ const ACCENTS: Array<{ id: AccentTheme; label: string; swatch: string }> = [
 export function PrivacySettingsView({
   user,
   onUserUpdated,
-  onAccountDeleted,
+  onDataErased,
+  onRestored,
 }: PrivacySettingsViewProps) {
   const [displayName, setDisplayName] = useState(user.displayName);
   const [saving, setSaving] = useState(false);
@@ -27,6 +30,9 @@ export function PrivacySettingsView({
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [alsoRemoveKeys, setAlsoRemoveKeys] = useState(false);
+  const restoreRef = useRef<HTMLInputElement | null>(null);
+  const persistent = isStoragePersistent();
 
   useEffect(() => {
     setDisplayName(user.displayName);
@@ -58,7 +64,7 @@ export function PrivacySettingsView({
     try {
       const { user: updated } = await api.updateProfile(patch);
       onUserUpdated(updated);
-      setSavedNotice('Settings saved to your private account.');
+      setSavedNotice('Settings saved on this device.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save settings.');
     } finally {
@@ -101,11 +107,35 @@ export function PrivacySettingsView({
     setDeleting(true);
     setError(null);
     try {
-      await api.deleteAccount();
-      onAccountDeleted();
+      await api.deleteAllData({ includeKeys: alsoRemoveKeys });
+      onDataErased(alsoRemoveKeys);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete account.');
+      setError(err instanceof Error ? err.message : 'Unable to delete data.');
       setDeleting(false);
+    }
+  };
+
+  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    if (file.size > 5 * 1024 * 1024) {
+      setError('Backup file must be smaller than 5 MB.');
+      return;
+    }
+    if (!window.confirm('Restoring replaces all BreatheWise data in this browser with the backup. Continue?')) return;
+    try {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch {
+        throw new Error('This file is not valid JSON.');
+      }
+      const { user: restored } = await api.importPrivacyData(parsed);
+      onRestored(restored);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not restore this backup.');
     }
   };
 
@@ -321,12 +351,13 @@ export function PrivacySettingsView({
             <ShieldCheck className="w-5 h-5 text-[var(--accent-primary)] shrink-0 mt-0.5" />
             <div>
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                Data Privacy & Account Isolation
+                Data Privacy &amp; Local Storage
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                Signed in as <span className="font-mono">{user.email}</span> ({user.authProvider}).
-                Every API call is verified against your server session so only you can read or edit
-                your health profile, advisor chats, and fitness logs.
+                {user.isDemo ? 'Sample profile. ' : ''}Your profile, health notes, advisor chats and workouts are stored
+                only in this browser. Nothing is uploaded to a BreatheWise server. Export a backup to move your data to
+                another device.
+                {!persistent && ' Warning: this browser is blocking storage, so data will be lost when the tab closes.'}
               </p>
             </div>
           </div>
@@ -449,8 +480,25 @@ export function PrivacySettingsView({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Export My Data (JSON)</span>
+                <span>Export Backup (JSON)</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => restoreRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Restore Backup</span>
+              </button>
+              <input
+                ref={restoreRef}
+                type="file"
+                accept="application/json,.json"
+                className="hidden"
+                onChange={handleRestore}
+                aria-label="Restore a BreatheWise backup file"
+              />
 
               <button
                 type="button"
@@ -467,25 +515,25 @@ export function PrivacySettingsView({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-900 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Account & All Data</span>
+                <span>{user.isDemo ? 'Start My Own Profile' : 'Delete Profile & All Data'}</span>
               </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Permanent Account Deletion Modal */}
+      {/* Permanent data deletion modal */}
       {confirmDeleteOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Confirm permanent account deletion"
+          aria-label="Confirm deleting all data"
         >
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-md w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Permanently delete your account?
+                {user.isDemo ? 'Clear the sample data?' : 'Permanently delete your data?'}
               </h3>
               <button
                 type="button"
@@ -496,17 +544,26 @@ export function PrivacySettingsView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-6">
-              This immediately erases your profile, AI plans, advisor chat logs, synced fitness
-              tokens, and challenge history from the database. This action cannot be undone.
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-4">
+              This erases your profile, health notes, AI plans, advisor chats, workouts and challenge history from
+              this browser. {user.isDemo ? 'You can then create your own profile.' : 'Export a backup first if you want to keep a copy. This cannot be undone.'}
             </p>
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 mb-6 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={alsoRemoveKeys}
+                onChange={(e) => setAlsoRemoveKeys(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300"
+              />
+              <span>Also remove my saved API keys</span>
+            </label>
             <div className="flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => setConfirmDeleteOpen(false)}
                 className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
               >
-                Keep Account
+                Cancel
               </button>
               <button
                 type="button"
@@ -514,7 +571,7 @@ export function PrivacySettingsView({
                 onClick={handleDeleteAccount}
                 className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg disabled:opacity-60"
               >
-                {deleting ? 'Erasing...' : 'Delete Permanently'}
+                {deleting ? 'Erasing...' : user.isDemo ? 'Clear Sample Data' : 'Delete Permanently'}
               </button>
             </div>
           </div>

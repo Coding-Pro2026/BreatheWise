@@ -13,7 +13,7 @@ import type {
   HealthMemoryFact,
   HouseholdProfile,
   PersonalizedHealthAdvice,
-} from '../src/types.ts';
+} from '../types';
 
 type Severity = 0 | 1 | 2 | 3; // 0 = clean, 1 = moderate, 2 = unhealthy for sensitive groups, 3 = unhealthy+
 
@@ -402,7 +402,7 @@ export function buildOfflineChatReply(
         : 'Time outdoor plans and ventilation around the clean window, and keep busy-road exposure short.'
     );
   }
-  lines.push('(The AI advisor isn’t available right now, so this answer comes from BreatheWise’s built-in guidance using live air data.)');
+  lines.push('(Built-in guidance from live air data. Add your own Gemini API key in the API Keys tab for GenAI answers.)');
   return lines.join('\n\n');
 }
 

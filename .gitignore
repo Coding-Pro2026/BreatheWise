@@ -7,5 +7,3 @@ coverage/
 .env*
 !.env.example
 
-# Runtime data: SQLite database, WAL files and the generated session secret
-data/

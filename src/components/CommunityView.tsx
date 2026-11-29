@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Award, CheckCircle2, Plus, Trash2, Trophy, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type { ChallengeItem, LeaderboardEntry, UserAccount } from '../types';
+import communityImage from '../assets/images/community_clean_commute_1795952690187.jpg';
 
 interface CommunityViewProps {
   user: UserAccount;
@@ -180,7 +181,7 @@ export function CommunityView({
         <div className="lg:col-span-5 relative min-h-[210px] bg-slate-900">
           {!bannerImgFailed ? (
             <img
-              src="/src/assets/images/community_clean_commute_1795952690187.jpg"
+              src={communityImage}
               alt="Families and neighbors cycling and walking along a winter city street"
               referrerPolicy="no-referrer"
               onError={() => setBannerImgFailed(true)}
@@ -417,7 +418,7 @@ export function CommunityView({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           {!user.privacy.leaderboardOptIn && (
             <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-              Your account is currently hidden from the public leaderboard (Privacy Settings). You can still view community progress below.
+              You are hidden from the leaderboard (Privacy &amp; Theme settings). You can still view community progress below.
             </div>
           )}
 

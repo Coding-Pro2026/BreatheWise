@@ -10,42 +10,47 @@ import type {
   HealthMemoryFact,
   HouseholdProfile,
   PersonalizedHealthAdvice,
-} from '../src/types.ts';
+} from '../types';
 import {
   buildOfflineChatReply,
   buildOfflineHealthAdvice,
   buildOfflinePlan,
   extractHealthMemoriesHeuristic,
 } from './offlineAdvisor.ts';
+import { getSettings } from './storage.ts';
 
-// Model is configurable so deployments can follow model availability without code changes
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-4-hydrogen').trim();
+/**
+ * Bring-your-own-key Gemini integration. Requests go directly from the user's browser to
+ * Google using the key they entered in the API Keys tab; no BreatheWise server is involved.
+ * Without a key (or when Gemini fails) every feature falls back to built-in guidance.
+ */
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const AI_TIMEOUT_MS = 45_000;
 
-let cachedClient: GoogleGenAI | null = null;
-let warnedMissingKey = false;
+let cachedClient: { key: string; client: GoogleGenAI } | null = null;
 
 export function isAiConfigured(): boolean {
-  const apiKey = process.env.GEMINI_API_KEY;
-  return Boolean(apiKey && apiKey.trim() && apiKey !== 'MY_GEMINI_API_KEY');
+  return getSettings().geminiApiKey.length > 0;
+}
+
+function activeModel(): string {
+  return getSettings().geminiModel || DEFAULT_GEMINI_MODEL;
+}
+
+function createClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({ apiKey, httpOptions: { timeout: AI_TIMEOUT_MS } });
 }
 
 function getGeminiClient(): GoogleGenAI {
-  if (!isAiConfigured()) {
-    throw new Error('Gemini API key is not configured on the server.');
+  const apiKey = getSettings().geminiApiKey;
+  if (!apiKey) {
+    throw new Error('No Gemini API key configured.');
   }
-  if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY!.trim(),
-      httpOptions: {
-        timeout: AI_TIMEOUT_MS,
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+  if (!cachedClient || cachedClient.key !== apiKey) {
+    cachedClient = { key: apiKey, client: createClient(apiKey) };
   }
-  return cachedClient;
+  return cachedClient.client;
 }
 
 function errorStatus(err: unknown): number | undefined {
@@ -54,6 +59,34 @@ function errorStatus(err: unknown): number | undefined {
     if (typeof status === 'number') return status;
   }
   return undefined;
+}
+
+/** Turns SDK/network errors into a short, actionable explanation for the user. */
+export function describeAiError(err: unknown): string {
+  const status = errorStatus(err);
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/API_KEY_INVALID|API key not valid|invalid api key/i.test(msg) || status === 401) {
+    return 'Your Gemini API key was rejected. Check it in the API Keys tab.';
+  }
+  if (status === 403 || /PERMISSION_DENIED/i.test(msg)) {
+    return 'This Gemini API key is not allowed to use the model. Check the key’s restrictions in Google AI Studio.';
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    return 'Your Gemini quota or rate limit was reached. Try again later.';
+  }
+  if (status === 404 || /NOT_FOUND|is not found/i.test(msg)) {
+    return `The model "${activeModel()}" is not available for this key. Pick another model in the API Keys tab.`;
+  }
+  if (/abort|timeout|timed out/i.test(msg)) {
+    return 'Gemini took too long to respond.';
+  }
+  if (/failed to fetch|network|fetch failed|load failed/i.test(msg)) {
+    return 'Could not reach Gemini. Check your internet connection.';
+  }
+  if (/incomplete|empty response|JSON/i.test(msg)) {
+    return 'Gemini returned an unusable response.';
+  }
+  return 'The Gemini request failed.';
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
@@ -78,20 +111,63 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
   throw lastError;
 }
 
-/** Runs the AI generator; on any failure (or missing key) falls back to deterministic offline guidance. */
-async function withOfflineFallback<T>(label: string, ai: () => Promise<T>, offline: () => T): Promise<T> {
+export const NO_KEY_REASON = 'No Gemini API key added. Add your own key in the API Keys tab for GenAI responses.';
+
+/** Runs the Gemini generator; on a missing key or any failure, falls back to offline guidance with a reason. */
+async function withOfflineFallback<T>(
+  label: string,
+  ai: () => Promise<T>,
+  offline: () => T
+): Promise<{ value: T; engine: 'gemini' | 'offline'; fallbackReason?: string }> {
   if (!isAiConfigured()) {
-    if (!warnedMissingKey) {
-      console.warn('[ai] GEMINI_API_KEY not configured: serving built-in offline guidance instead of GenAI responses.');
-      warnedMissingKey = true;
-    }
-    return offline();
+    return { value: offline(), engine: 'offline', fallbackReason: NO_KEY_REASON };
   }
   try {
-    return await ai();
+    return { value: await ai(), engine: 'gemini' };
   } catch (err) {
-    console.warn(`[ai] ${label} failed, using offline guidance:`, err instanceof Error ? err.message : err);
-    return offline();
+    console.warn(`[ai] ${label} failed, using built-in guidance:`, err instanceof Error ? err.message : err);
+    return { value: offline(), engine: 'offline', fallbackReason: describeAiError(err) };
+  }
+}
+
+/** Lists models this key may call with generateContent, preferring fast "flash" models first. */
+export async function listGeminiModels(apiKey: string): Promise<string[]> {
+  const client = createClient(apiKey.trim());
+  const pager = await client.models.list({ config: { pageSize: 100 } });
+  const names: string[] = [];
+  for await (const model of pager) {
+    const actions = (model as { supportedActions?: string[] }).supportedActions;
+    const name = (model.name || '').replace(/^models\//, '');
+    if (!name || !/^gemini/i.test(name)) continue;
+    if (actions && !actions.includes('generateContent')) continue;
+    if (/embedding|image|tts|audio|live|vision-only/i.test(name)) continue;
+    names.push(name);
+    if (names.length >= 100) break;
+  }
+  const score = (n: string) =>
+    (/flash/i.test(n) ? 0 : 10) + (/lite/i.test(n) ? 2 : 0) + (/preview|exp/i.test(n) ? 4 : 0) + (/latest/i.test(n) ? 1 : 0);
+  return Array.from(new Set(names)).sort((a, b) => score(a) - score(b) || b.localeCompare(a, undefined, { numeric: true }));
+}
+
+/**
+ * Validates a key by listing its models and choosing a usable one (keeping the preferred model
+ * when it is available). Returns a user-facing error message when the key does not work.
+ */
+export async function testGeminiKey(
+  apiKey: string,
+  preferredModel = ''
+): Promise<{ ok: true; models: string[]; model: string } | { ok: false; error: string }> {
+  const key = apiKey.trim();
+  if (!key) return { ok: false, error: 'Enter a Gemini API key first.' };
+  try {
+    const models = await listGeminiModels(key);
+    if (models.length === 0) {
+      return { ok: false, error: 'This key has no Gemini text models available.' };
+    }
+    const model = preferredModel && models.includes(preferredModel) ? preferredModel : models[0];
+    return { ok: true, models, model };
+  } catch (err) {
+    return { ok: false, error: describeAiError(err) };
   }
 }
 
@@ -259,11 +335,12 @@ export async function generateTailoredAirPlan(
   healthProfile?: HealthConditionProfile,
   healthMemories: HealthMemoryFact[] = []
 ): Promise<Omit<AiActionPlan, 'id' | 'generatedAt'>> {
-  return withOfflineFallback(
+  const result = await withOfflineFallback(
     'Plan generation',
     () => generateTailoredAirPlanWithAi(profile, airQuality, recentActivities, healthProfile, healthMemories),
     () => buildOfflinePlan(profile, airQuality, recentActivities, healthProfile, healthMemories)
   );
+  return { ...result.value, engine: result.engine, fallbackReason: result.fallbackReason };
 }
 
 async function generateTailoredAirPlanWithAi(
@@ -326,7 +403,7 @@ Keep all prose crisp, empathetic, evidence-based, and free of alarmism.
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model: activeModel(),
       contents: prompt,
       config: {
         systemInstruction:
@@ -423,11 +500,11 @@ export async function generateAdvisorChatReply(
   recentActivities: FitnessActivity[],
   healthProfile: HealthConditionProfile,
   healthMemories: HealthMemoryFact[]
-): Promise<{ text: string; engine: 'gemini' | 'offline' }> {
-  return withOfflineFallback<{ text: string; engine: 'gemini' | 'offline' }>(
+): Promise<{ text: string; engine: 'gemini' | 'offline'; fallbackReason?: string }> {
+  const result = await withOfflineFallback(
     'Advisor chat',
-    async () => ({
-      text: await generateAdvisorChatReplyWithAi(
+    () =>
+      generateAdvisorChatReplyWithAi(
         userMessage,
         history,
         profile,
@@ -436,13 +513,9 @@ export async function generateAdvisorChatReply(
         healthProfile,
         healthMemories
       ),
-      engine: 'gemini' as const,
-    }),
-    () => ({
-      text: buildOfflineChatReply(userMessage, profile, airQuality, healthProfile, healthMemories),
-      engine: 'offline' as const,
-    })
+    () => buildOfflineChatReply(userMessage, profile, airQuality, healthProfile, healthMemories)
   );
+  return { text: result.value, engine: result.engine, fallbackReason: result.fallbackReason };
 }
 
 async function generateAdvisorChatReplyWithAi(
@@ -496,7 +569,7 @@ PERSISTENT PRIVATE HEALTH MEMORY FOR THIS USER (REMEMBER AND APPLY AUTOMATICALLY
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model: activeModel(),
       contents: fullPrompt,
       config: {
         systemInstruction:
@@ -543,7 +616,7 @@ USER MESSAGE:
 
   try {
     const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model: activeModel(),
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -588,11 +661,12 @@ export async function generatePersonalizedHealthAdvice(
   healthMemories: HealthMemoryFact[],
   airQuality: AirQualityData
 ): Promise<Omit<PersonalizedHealthAdvice, 'id' | 'generatedAt'>> {
-  return withOfflineFallback(
+  const result = await withOfflineFallback(
     'Health advice',
     () => generatePersonalizedHealthAdviceWithAi(profile, healthProfile, healthMemories, airQuality),
     () => buildOfflineHealthAdvice(profile, healthProfile, healthMemories, airQuality)
   );
+  return { ...result.value, engine: result.engine, fallbackReason: result.fallbackReason };
 }
 
 async function generatePersonalizedHealthAdviceWithAi(
@@ -646,7 +720,7 @@ REQUIREMENTS:
 
   const response = await withRetry(() =>
     ai.models.generateContent({
-      model: GEMINI_MODEL,
+      model: activeModel(),
       contents: prompt,
       config: {
         systemInstruction:

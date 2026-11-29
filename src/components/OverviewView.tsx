@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api, formatSpeed, formatTemp, getRiskStyle } from '../lib/api';
 import type { AirQualityData, CitySearchResult, UserAccount } from '../types';
+import heroImage from '../assets/images/hero_winter_skyline_1795952689925.jpg';
 
 interface OverviewViewProps {
   user: UserAccount;
@@ -353,7 +354,7 @@ export function OverviewView({
         <div className="lg:col-span-5 relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 min-h-[280px] flex flex-col justify-end bg-slate-900">
           {!heroImgFailed ? (
             <img
-              src="/src/assets/images/hero_winter_skyline_1795952689925.jpg"
+              src={heroImage}
               alt="Winter urban horizon"
               referrerPolicy="no-referrer"
               onError={() => setHeroImgFailed(true)}

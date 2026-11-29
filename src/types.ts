@@ -36,12 +36,12 @@ export interface HouseholdProfile {
   cookingFuel: 'gas' | 'induction_electric' | 'biomass';
 }
 
+/** A local, browser-stored profile (BreatheWise has no server accounts). */
 export interface UserAccount {
   id: string;
-  email: string;
   displayName: string;
   anonymousHandle: string;
-  authProvider: 'demo' | 'password' | 'google';
+  /** True for the "explore with sample data" profile. */
   isDemo: boolean;
   points: number;
   streakDays: number;
@@ -179,6 +179,8 @@ export interface AiActionPlan {
     co2SavedKg: number;
   };
   engine?: GuidanceEngine;
+  /** Why built-in guidance was used instead of Gemini (missing key, rejected key, quota...). */
+  fallbackReason?: string;
 }
 
 export interface ChatMessage {
@@ -215,17 +217,9 @@ export interface LeaderboardEntry {
   isAnonymous: boolean;
 }
 
-export interface FitnessConnection {
-  provider: 'strava' | 'fitbit';
-  connected: boolean;
-  configuredOnServer: boolean;
-  athleteName?: string;
-  lastSyncedAt?: string;
-}
-
 export interface FitnessActivity {
   id: string;
-  provider: 'strava' | 'fitbit' | 'gpx_import' | 'ble_sensor' | 'manual';
+  provider: 'gpx_import' | 'csv_import' | 'ble_sensor' | 'manual' | 'sample';
   title: string;
   activityType: string;
   durationMin: number;
@@ -236,14 +230,6 @@ export interface FitnessActivity {
   ambientPm25: number;
   respiratoryLoadIndex: 'Low' | 'Moderate' | 'Elevated' | 'High';
   guidanceNote: string;
-}
-
-export interface AuthConfigStatus {
-  googleConfigured: boolean;
-  stravaConfigured: boolean;
-  fitbitConfigured: boolean;
-  aiConfigured: boolean;
-  appUrl: string;
 }
 
 export interface HealthConditionProfile {
@@ -287,5 +273,15 @@ export interface PersonalizedHealthAdvice {
   dayByDayForecast: HealthDayAdvisory[];
   clinicalDisclaimer: string;
   engine?: GuidanceEngine;
+  fallbackReason?: string;
+}
+
+/** User-supplied keys and model choice (bring-your-own-key). Stored only in this browser. */
+export interface AppSettings {
+  geminiApiKey: string;
+  geminiModel: string;
+  openMeteoApiKey: string;
+  /** Persist keys in localStorage; when false they live only in memory for this tab. */
+  rememberKeys: boolean;
 }
 

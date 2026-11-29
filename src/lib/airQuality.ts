@@ -1,10 +1,55 @@
+/**
+ * Live air quality & weather from Open-Meteo, fetched directly from the browser.
+ * Free (non-commercial) use needs no key. An optional Open-Meteo API key (set in the
+ * API Keys tab) switches to the commercial "customer-" endpoints with higher limits.
+ */
 import type {
   AirQualityData,
   AirTrendSummary,
   CitySearchResult,
   DailyAirTrend,
   HourlyAirPoint,
-} from '../src/types.ts';
+} from '../types';
+import { getSettings } from './storage.ts';
+
+type OpenMeteoService = 'air-quality' | 'forecast' | 'geocoding';
+
+/** Builds an Open-Meteo URL for the free or commercial (API key) tier. */
+export function openMeteoUrl(service: OpenMeteoService, apiKey = getSettings().openMeteoApiKey): URL {
+  const prefix = apiKey ? 'customer-' : '';
+  const url =
+    service === 'air-quality'
+      ? new URL(`https://${prefix}air-quality-api.open-meteo.com/v1/air-quality`)
+      : service === 'forecast'
+      ? new URL(`https://${prefix}api.open-meteo.com/v1/forecast`)
+      : new URL(`https://${prefix}geocoding-api.open-meteo.com/v1/search`);
+  if (apiKey) url.searchParams.set('apikey', apiKey);
+  return url;
+}
+
+function cacheScope(): string {
+  return getSettings().openMeteoApiKey ? 'paid' : 'free';
+}
+
+/** Verifies Open-Meteo is reachable (and the optional API key is accepted). */
+export async function testOpenMeteoConnection(apiKey: string): Promise<{ ok: boolean; message: string }> {
+  try {
+    const url = openMeteoUrl('air-quality', apiKey.trim());
+    url.searchParams.set('latitude', '51.5');
+    url.searchParams.set('longitude', '-0.12');
+    url.searchParams.set('current', 'pm2_5');
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+    if (res.ok) {
+      return { ok: true, message: apiKey.trim() ? 'Open-Meteo accepted your API key.' : 'Live data reachable (free tier, no key needed).' };
+    }
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      return { ok: false, message: `Open-Meteo rejected this API key (HTTP ${res.status}).` };
+    }
+    return { ok: false, message: `Open-Meteo responded with HTTP ${res.status}. Try again shortly.` };
+  } catch {
+    return { ok: false, message: 'Could not reach Open-Meteo. Check your internet connection.' };
+  }
+}
 
 const AQ_CACHE_TTL_MS = 5 * 60 * 1000;
 const AQ_CACHE_MAX_ENTRIES = 500;
@@ -90,13 +135,13 @@ export async function searchCities(query: string): Promise<CitySearchResult[]> {
     return WINTER_SMOG_PRESETS;
   }
 
-  const cacheKey = cleaned.toLowerCase();
+  const cacheKey = `${cacheScope()}:${cleaned.toLowerCase()}`;
   const cached = GEO_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.results;
   }
 
-  const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
+  const url = openMeteoUrl('geocoding');
   url.searchParams.set('name', cleaned);
   url.searchParams.set('count', '8');
   url.searchParams.set('language', 'en');
@@ -171,7 +216,7 @@ export async function fetchAirQuality(
   }
   const latFixed = Number(latitude.toFixed(3));
   const lonFixed = Number(longitude.toFixed(3));
-  const cacheKey = `v3:${latFixed},${lonFixed}`;
+  const cacheKey = `v3:${cacheScope()}:${latFixed},${lonFixed}`;
   const relabel = (data: AirQualityData): AirQualityData => ({
     ...data,
     city: city || data.city,
@@ -205,7 +250,7 @@ async function loadAirQuality(
   city: string,
   country: string
 ): Promise<AirQualityData> {
-  const aqUrl = new URL('https://air-quality-api.open-meteo.com/v1/air-quality');
+  const aqUrl = openMeteoUrl('air-quality');
   aqUrl.searchParams.set('latitude', String(latFixed));
   aqUrl.searchParams.set('longitude', String(lonFixed));
   aqUrl.searchParams.set(
@@ -217,7 +262,7 @@ async function loadAirQuality(
   aqUrl.searchParams.set('forecast_days', '2');
   aqUrl.searchParams.set('timezone', 'auto');
 
-  const weatherUrl = new URL('https://api.open-meteo.com/v1/forecast');
+  const weatherUrl = openMeteoUrl('forecast');
   weatherUrl.searchParams.set('latitude', String(latFixed));
   weatherUrl.searchParams.set('longitude', String(lonFixed));
   weatherUrl.searchParams.set('current', 'temperature_2m,relative_humidity_2m,wind_speed_10m');
@@ -236,6 +281,9 @@ async function loadAirQuality(
   ]);
 
   if (!aqRes.ok) {
+    if (getSettings().openMeteoApiKey && [400, 401, 403].includes(aqRes.status)) {
+      throw new Error('Open-Meteo rejected your API key. Update or remove it in the API Keys tab.');
+    }
     throw new Error(`Air quality feed unavailable (${aqRes.status})`);
   }
 

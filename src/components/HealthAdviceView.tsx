@@ -27,6 +27,7 @@ import type {
 interface HealthAdviceViewProps {
   user: UserAccount;
   airQuality: AirQualityData | null;
+  onOpenKeys: () => void;
 }
 
 const CONDITION_PRESETS = [
@@ -107,7 +108,7 @@ function categoryLabel(cat: HealthMemoryFact['category']): string {
   }
 }
 
-export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
+export function HealthAdviceView({ user, airQuality, onOpenKeys }: HealthAdviceViewProps) {
   const [healthProfile, setHealthProfile] = useState<HealthConditionProfile>({
     conditions: [],
     pollutantTriggers: [],
@@ -137,7 +138,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
   const [chatLoading, setChatLoading] = useState(false);
   const [rememberedToast, setRememberedToast] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const [offlineChatNotice, setOfflineChatNotice] = useState(false);
+  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -274,7 +275,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
     try {
       const res = await api.sendChatMessage(content);
       setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
-      setOfflineChatNotice(res.engine === 'offline');
+      setOfflineChatNotice(res.engine === 'offline' ? res.fallbackReason || 'Built-in guidance was used.' : null);
       if (res.newlyRemembered && res.newlyRemembered.length > 0) {
         setMemories((prev) => [...res.newlyRemembered, ...prev]);
         setRememberedToast(
@@ -391,8 +392,11 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
                     {advice.headline}
                   </h3>
                   {advice.engine === 'offline' && (
-                    <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
-                      Built-in guidance from live air data: the AI advisor is not available right now.
+                    <p className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
+                      <span>Built-in guidance from live air data. {advice.fallbackReason || ''}</span>
+                      <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                        Open API Keys
+                      </button>
                     </p>
                   )}
                   <p className="text-sm text-slate-700 dark:text-slate-300 mt-2 leading-relaxed">
@@ -538,7 +542,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
                   My Private Health &amp; Allergy Profile
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Stored strictly for your account and never exposed on public leaderboards.
+                  Stored only in this browser and never shown on leaderboards or share cards.
                 </p>
               </div>
               {profileSaved && (
@@ -864,7 +868,10 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
               )}
               {offlineChatNotice && !chatLoading && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                  The AI advisor isn’t available, so replies use BreatheWise’s built-in guidance.
+                  Built-in guidance: {offlineChatNotice}{' '}
+                  <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                    Open API Keys
+                  </button>
                 </p>
               )}
             </div>

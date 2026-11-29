@@ -18,12 +18,14 @@ import type {
   HouseholdProfile,
   UserAccount,
 } from '../types';
+import indoorImage from '../assets/images/indoor_air_sanctuary_1795952690189.jpg';
 
 interface AssistantViewProps {
   user: UserAccount;
   airQuality: AirQualityData | null;
   onUserUpdated: (user: UserAccount) => void;
   onChallengeAdded: () => void;
+  onOpenKeys: () => void;
 }
 
 const QUICK_QUESTIONS = [
@@ -38,6 +40,7 @@ export function AssistantView({
   airQuality,
   onUserUpdated,
   onChallengeAdded,
+  onOpenKeys,
 }: AssistantViewProps) {
   const [plan, setPlan] = useState<AiActionPlan | null>(null);
   const [planLoading, setPlanLoading] = useState(true);
@@ -60,7 +63,7 @@ export function AssistantView({
   const [indoorImgFailed, setIndoorImgFailed] = useState(false);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const [offlineChatNotice, setOfflineChatNotice] = useState(false);
+  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
 
   // Re-sync the editor only when the saved profile actually changes (not on unrelated user updates
   // like a theme toggle), so unsaved edits are not wiped out.
@@ -168,9 +171,9 @@ export function AssistantView({
     if (!textOverride) setChatInput('');
 
     try {
-      const { userMessage, assistantMessage, newlyRemembered, engine } = await api.sendChatMessage(content);
+      const { userMessage, assistantMessage, newlyRemembered, engine, fallbackReason } = await api.sendChatMessage(content);
       setMessages((prev) => [...prev, userMessage, assistantMessage]);
-      setOfflineChatNotice(engine === 'offline');
+      setOfflineChatNotice(engine === 'offline' ? fallbackReason || 'Built-in guidance was used.' : null);
       if (newlyRemembered && newlyRemembered.length > 0) {
         setRememberedNotice(
           `Saved to your Health Advisor memory: ${newlyRemembered.map((m) => m.fact).join('; ')}`
@@ -464,8 +467,11 @@ export function AssistantView({
                   {plan.executiveSummary}
                 </p>
                 {plan.engine === 'offline' && (
-                  <p className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
-                    Built-in plan from live air data: the GenAI service is not available right now.
+                  <p className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
+                    <span>Built-in plan from live air data. {plan.fallbackReason || ''}</span>
+                    <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                      Open API Keys
+                    </button>
                   </p>
                 )}
               </div>
@@ -519,7 +525,7 @@ export function AssistantView({
                   <div className="md:col-span-5 relative min-h-[180px] bg-slate-100 dark:bg-slate-800">
                     {!indoorImgFailed ? (
                       <img
-                        src="/src/assets/images/indoor_air_sanctuary_1795952690189.jpg"
+                        src={indoorImage}
                         alt="Sunlit winter living room with HEPA purifier and indoor plants"
                         referrerPolicy="no-referrer"
                         onError={() => setIndoorImgFailed(true)}
@@ -674,7 +680,7 @@ export function AssistantView({
             {messages.length === 0 ? (
               <div className="space-y-4">
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Conversations stay isolated to your account and are never shared on the community
+                  Conversations are stored only in this browser and are never shared on the community
                   leaderboard. Try a quick prompt below:
                 </p>
                 <div className="space-y-2">
@@ -720,7 +726,10 @@ export function AssistantView({
             )}
             {offlineChatNotice && !chatLoading && (
               <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                The GenAI advisor isn’t available, so replies use BreatheWise’s built-in guidance.
+                Built-in guidance: {offlineChatNotice}{' '}
+                <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                  Open API Keys
+                </button>
               </p>
             )}
           </div>

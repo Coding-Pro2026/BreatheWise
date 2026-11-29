@@ -1,0 +1,10 @@
+# Netlify deployment for BreatheWise (static single-page app, no server or secrets required).
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Security headers and SPA routing live in public/_headers and public/_redirects,
+# which Vite copies into dist/ so they also work with drag-and-drop deploys.
