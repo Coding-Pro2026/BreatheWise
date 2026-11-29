@@ -11,6 +11,55 @@ It is a **local-first, static web app**:
 
 ---
 
+## Chosen Vertical
+
+**Urban Air Quality Assistant.** A GenAI-powered assistant that helps families and communities get through severe winter smog and urban air pollution. It suggests low-emission daily routines, indoor air quality hacks and sustainable alternatives tailored to the user's location and lifestyle, and explains the direct impact of each choice.
+
+**Persona:** a city household (for example in Delhi, Lahore, Kraków or Beijing) with children, seniors or someone with asthma. They need to decide every day when to go out, when to open windows, how to commute and how to heat and cook with less pollution.
+
+## Approach and Logic
+
+1. **Live context first.** The app fetches real-time and forecast US AQI, PM2.5, PM10, NO₂, SO₂, O₃, temperature, humidity and wind for the user's city from Open-Meteo. No key is needed for this data.
+2. **User context.** The user's profile covers:
+   - household size, children and seniors,
+   - respiratory sensitivity,
+   - commute mode, heating and cooking fuel,
+   - whether they own an air purifier,
+   - their health conditions, allergies and triggers,
+   - medications and inhalers,
+   - health facts remembered from chat.
+3. **Decision logic.** These rules drive both the AI prompts and the built-in advisor:
+   - **Severity bands** follow the US AQI: 0–50 clean, 51–100 moderate, 101–150 unhealthy for sensitive groups, and above 150 unhealthy. At 101 and above, the plan switches to keeping indoor air filtered and moving exercise indoors.
+   - **Personal thresholds.** "Avoid outdoors" starts at AQI 151 for most people, 126 for sensitive households (children, seniors, any condition or trigger) and 101 for asthma or COPD. "Caution" starts 50 points lower in each case.
+   - **Dispersion.** Wind below 8 km/h means pollution builds up, so exposure advice tightens around the forecast peak hour.
+   - **Ventilation window.** The cleanest 2-hour window in the next 24 hours tells the user when to open windows.
+   - **Lifestyle swaps** depend on the profile. A petrol car leads to transit, car-pool or electric-vehicle swaps; a wood stove to electric heating; and gas or biomass cooking to induction cooking plus ventilation. Without a purifier, the app suggests a DIY Corsi-Rosenthal box fan filter.
+4. **Explain the impact.** Every routine shows the % reduction in exposure and the kg of CO₂e saved, also converted into **km of driving avoided** and **tree-days of absorption**.
+5. **GenAI with a safe fallback.** When the user adds their own Gemini key, all of this context goes to Gemini, which returns structured JSON that the app validates and sanitizes. Without a key, or if the call fails, the deterministic rule-based advisor produces the same kinds of output. The interface always shows which engine answered.
+
+## How the Solution Works
+
+1. **Onboarding:** enter your name and city (city search with suggestions), or explore sample data.
+2. **Overview:** current AQI, the main pollutant, what to do now, a 24-hour forecast and the best ventilation window. Refresh refetches live data.
+3. **Trends:** multi-pollutant charts, an hourly heatmap, a 7-day view and comparison with another city.
+4. **Health Advisor:** save your conditions, triggers and medications. You get day-by-day Safe / Caution / Avoid verdicts with carry checklists, and a chat that remembers health facts.
+5. **Action Planner:** low-emission routines, indoor hacks by cost tier, sustainable swaps with monthly CO₂ savings, and a suggested challenge.
+6. **Challenges:** log clean-air actions to earn points, build streaks and save CO₂, plus a leaderboard.
+7. **Workouts:** log workouts or import CSV/GPX files to see a respiratory load score based on the air at the time.
+8. **Share Progress:** a downloadable progress card.
+9. **API Keys and Privacy:** add your own keys, change the theme and accent, back up or restore, and delete all data.
+
+## Assumptions
+
+- Open-Meteo modelled data is accurate enough for daily planning. It is not a medical-grade sensor network.
+- US AQI bands and the WHO 24-hour PM2.5 guideline (15 µg/m³) are suitable reference points for any city.
+- CO₂e factors are average estimates: about 0.17 kg per km for a petrol car and about 22 kg of CO₂ absorbed per tree per year. Actual savings vary.
+- Users who want GenAI answers bring their own Gemini key. The app is fully usable without one.
+- Data stays in one browser (local-first). There is no shared server, so the leaderboard compares the user with a built-in reference community.
+- The advice is general guidance, not medical advice. Users with asthma or COPD should follow their clinician's action plan.
+
+---
+
 ## Key Features
 
 ### 1. Live Air Overview & Global City Search
