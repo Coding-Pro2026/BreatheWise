@@ -1,57 +1,51 @@
 # BreatheWise — Urban Air Quality Assistant
 
-**BreatheWise** is a full-stack, GenAI-powered web application that helps families and urban communities navigate severe winter smog and air pollution. It combines live global atmospheric data, interactive multi-day air trend visualizations, persistent health-memory AI guidance, community clean-air challenges, direct fitness device integrations, and privacy-first user data isolation.
+**BreatheWise** helps families and urban communities navigate severe winter smog. It combines live air quality and weather data, interactive trend charts, a private health advisor, clean-air challenges, workout exposure scoring, and shareable progress cards.
+
+It is a **local-first, static web app**:
+
+- **No sign-up and no server.** Your profile and data are stored only in your browser.
+- **No API key required.** Live air quality and weather come from [Open-Meteo](https://open-meteo.com), which is free for non-commercial use.
+- **Bring your own AI key (optional).** Paste your own Google Gemini API key in the **API Keys** tab to get GenAI-written plans, chat answers and health forecasts. Without a key, a built-in rule-based advisor answers using the same live data.
+- **Deploys anywhere static files can be hosted**, including Netlify (ready to go, see below).
 
 ---
 
 ## Key Features
 
 ### 1. Live Air Overview & Global City Search
-- Real-time air quality and weather telemetry powered by the Open-Meteo Air Quality, Weather, and Geocoding APIs (no external AQI key required).
-- Displays **US AQI**, **European EAQI**, **PM2.5**, **PM10**, **NO₂**, **SO₂**, **Ozone (O₃)**, **CO**, temperature, humidity, and wind speed.
-- Calculates the **cleanest 2-hour ventilation window** over the next 24 hours to guide safe indoor air exchange.
-- Includes global city autocomplete search alongside quick-switch winter smog hotspots (New Delhi, Lahore, Krakow, Milan, Salt Lake City, Beijing).
+- Real-time **US AQI**, **European EAQI**, **PM2.5**, **PM10**, **NO₂**, **SO₂**, **Ozone**, **CO**, temperature, humidity and wind from Open-Meteo.
+- The **cleanest 2-hour ventilation window** in the next 24 hours.
+- Worldwide city autocomplete plus quick-switch winter smog hotspots.
 
-### 2. Interactive Air Trends Visualizer
-- **Multi-Pollutant Time-Series Explorer** across **24-hour forecast**, **48-hour timeline** (with interactive zoom brush), and **7-day daily trends** (5 past days + 2 forecast days).
-- Toggleable pollutant layers (**PM2.5**, **PM10**, **NO₂**, **Ozone**, **AQI**) with a dashed **Wind Dispersion (km/h)** overlay to identify winter thermal inversions.
-- **WHO 2021 Guideline Reference Lines** and real-time pollutant exposure ratio bars.
-- **48-Hour Smog Intensity Matrix** (clickable hourly heatmap with per-hour atmospheric breakdown and ventilation guidance).
-- **7-Day Peak vs. Average Bar Chart** with live side-by-side **City Comparison**.
+### 2. Interactive Air Trends
+- **24-hour**, **48-hour** (with zoom brush) and **7-day** views with toggleable PM2.5, PM10, NO₂, Ozone and AQI layers and a wind overlay.
+- WHO 2021 guideline reference lines, a clickable 48-hour smog heatmap, and a 7-day comparison against another city.
 
-### 3. Personalized Health Advisor & Persistent AI Memory
-- Private **Health & Allergy Profile** for conditions (e.g., Asthma, Allergic Rhinitis, COPD), pollutant/weather triggers (PM2.5, PM10, NO₂, Ozone, cold dry air), and inhalers/medications/protective gear.
-- **Automatic Chat Memory Extraction**: When you mention an allergy, respiratory condition, inhaler, or routine constraint in chat, the backend automatically extracts and stores it in your private health memory bank and applies it to future conversations and forecasts.
-- **Day-by-Day Forecast Advisories**: Generates structured **Safe**, **Caution**, or **Avoid Outdoors** verdicts for today and upcoming forecast days, complete with carry checklists (e.g., rescue inhaler, sealed N95/FFP2 mask, antihistamine), highest-risk windows, and indoor alternatives.
-- Full transparency and control: inspect, manually add, or delete any remembered health detail at any time.
+### 3. Personalized Health Advisor with Memory
+- A private health and allergy profile (conditions, pollutant/weather triggers, inhalers and gear).
+- Health details you mention in chat are remembered automatically and applied to future advice. You can review, add or delete them at any time.
+- Day-by-day **Safe / Caution / Avoid Outdoors** verdicts with carry checklists.
 
-### 4. GenAI Low-Emission Routines & Indoor Air Hacks
-- Generates structured daily plans grounded in live local AQI, weather, household profile (children, seniors, heating type, cooking fuel, air purifier availability, commute mode), synced fitness load, and health memory:
-  - **Low-Emission Daily Routines** with estimated PM2.5 exposure reduction and kg CO₂e saved.
-  - **Indoor Air Quality Hacks** filterable by cost tier (**Free**, **Budget**, **Moderate**) with step-by-step instructions and scientific explanations.
-  - **Sustainable Alternatives** with monthly CO₂e savings and neighborhood-level air impact.
-  - One-click addition of AI-suggested challenges to your challenge board.
+### 4. AI Action Planner & Advisor Chat
+- Low-emission daily routines, indoor air hacks by cost tier, and sustainable swaps tailored to your household.
+- Uses **your Gemini key** when added. Otherwise it uses the built-in advisor, and the UI always says which one answered and why.
 
-### 5. Community Challenges & Privacy-Safe Leaderboard
-- Pre-seeded and custom neighborhood challenges across **Mobility**, **Indoor Air**, **Energy & Heating**, and **Community Action**.
-- Daily per-challenge completion deduplication with atomic point awards, CO₂e tracking, and daily streaks.
-- **Global** and **City-Scoped** leaderboards that strictly respect each user's **Leaderboard Opt-In** and **Anonymous Handle** settings (never exposing emails, addresses, health data, or workouts).
+### 5. Community Challenges & Leaderboard
+- Starter challenges plus up to 30 custom ones. Points, CO₂e and streaks are awarded once per challenge per day, and streaks reset after a missed day.
+- Rank against the built-in reference community, globally or within your city, with optional anonymous mode.
 
-### 6. Direct Fitness App & Wearable Integration
-- **Strava & Fitbit OAuth 2.0** popup integrations with AES-256-GCM encrypted token storage on the server and one-click activity sync.
-- **GPX & CSV Workout Import** (supports exports from Apple Health, Garmin, Polar, Samsung Health, and Strava).
-- **Web Bluetooth Heart-Rate Sensor Pairing** (`heart_rate` GATT service) for live BPM reading in supported Chromium browsers.
-- **Air-Adjusted Respiratory Load Scoring** (`Low`, `Moderate`, `Elevated`, `High`) comparing workout duration, intensity, and outdoor/indoor setting against live local PM2.5.
+### 6. Workout Log & Exposure Scoring
+- **GPX import** (including heart-rate extensions), **header-aware CSV import** (Strava, Garmin, Polar, Apple Health or Fitbit exports: quoted fields, `h:mm:ss` or seconds, km/mi/m, dates, up to 25 rows), manual logging, and **Web Bluetooth heart-rate straps**.
+- Each workout gets an air-adjusted respiratory load score based on live PM2.5.
 
-### 7. Social Progress Card Studio
-- High-DPI HTML5 Canvas visual card generator supporting **Landscape (1200×630)** and **Square (1080×1080)** formats with 3 curated themes.
-- Respects privacy settings (anonymous handle and optional neighborhood hiding).
-- Instant PNG download, Web Share API support, copyable caption, and direct share links for **X**, **LinkedIn**, and **WhatsApp**.
+### 7. Social Progress Cards
+- Landscape or square PNG cards in 3 themes that respect your privacy settings, with share links for X, LinkedIn and WhatsApp.
 
-### 8. Customization, Accessibility & Security
-- **Light / Dark Mode Toggle** (`@custom-variant dark` in Tailwind CSS v4).
-- **4 Accent Palettes** (Glacier Teal, Nordic Blue, Pine Emerald, Winter Amber), **Layout Density** (Comfortable / Compact), **Unit Preferences** (US AQI / EU EAQI, °C / °F, km / mi), and **Reduced Motion** toggle.
-- **Data Sovereignty**: Export all personal data as JSON, clear AI chat history, or permanently delete your account and all associated records (`ON DELETE CASCADE`).
+### 8. Privacy, Portability & Customization
+- Light/dark mode, 4 accent palettes, density, units (US/EU AQI, °C/°F, km/mi) and reduced motion.
+- **Export / restore backups** (JSON) to move data between devices. Backups never include API keys.
+- Delete everything at any time, optionally including your saved keys.
 
 ---
 
@@ -59,116 +53,118 @@
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Recharts, Motion (`motion/react`), Lucide Icons |
-| **Backend** | Node.js, Express, TypeScript (`tsx`), Zod |
-| **Database** | SQLite (`better-sqlite3` with WAL mode & foreign-key cascading) |
-| **AI Integration** | `@google/genai` SDK (server-side only) |
-| **Atmospheric Data** | Open-Meteo Air Quality, Weather & Geocoding APIs |
+| **App** | React 19, TypeScript, Vite, Tailwind CSS v4, Recharts, Motion, Lucide Icons |
+| **Storage** | Browser `localStorage`, validated with Zod (falls back to in-memory storage if storage is blocked) |
+| **Live data** | Open-Meteo Air Quality, Weather & Geocoding APIs (called directly from the browser) |
+| **AI (optional)** | `@google/genai`, called directly from the browser with the user's own key and loaded only when needed |
+| **Hosting** | Any static host. Netlify config included |
 
 ---
 
-## Architecture & Project Structure
+## Project Structure
 
 ```text
-├── server.ts                       # Express API server, OAuth flows, Vite middleware & static serving
-├── server/
-│   ├── db.ts                       # SQLite schema, WAL setup, indexes, and initial challenge/peer seeding
-│   ├── security.ts                 # scrypt hashing, HMAC session tokens, AES-256-GCM encryption, rate limiting
-│   ├── airQuality.ts               # Open-Meteo geocoding, live AQI, 48h & 7-day trend aggregation
-│   └── gemini.ts                   # Server-side GenAI plans, contextual chat, health memory extraction & forecast advice
 ├── src/
-│   ├── App.tsx                     # Workspace shell, sidebar navigation, theme/accent sync, ErrorBoundary
+│   ├── App.tsx                     # Shell, navigation, theme sync, cross-tab sync
 │   ├── types.ts                    # Shared TypeScript interfaces
-│   ├── lib/api.ts                  # Typed API client with in-memory Bearer token management
+│   ├── lib/
+│   │   ├── api.ts                  # Local data layer (validated reads/writes, backups)
+│   │   ├── storage.ts              # localStorage wrapper + bring-your-own-key settings
+│   │   ├── airQuality.ts           # Open-Meteo fetching, gap filling, trend aggregation
+│   │   ├── ai.ts                   # Gemini BYOK: model discovery, prompts, output sanitizing
+│   │   ├── offlineAdvisor.ts       # Built-in rule-based guidance (no key needed)
+│   │   ├── community.ts            # Starter challenges, reference community, load scoring
+│   │   └── workoutCsv.ts           # Header-aware CSV workout parser
 │   └── components/
-│       ├── AuthGate.tsx            # Split-screen auth (Test Sandbox, Google OAuth, Email/Password)
-│       ├── OverviewView.tsx        # Live AQI dashboard, city search, ventilation window & 24h chart
-│       ├── AirTrendsView.tsx       # Multi-pollutant explorer, wind overlay, 48h heatmap & 7-day comparison
-│       ├── HealthAdviceView.tsx    # Private health profile, AI memory bank & forecast go/stay-indoors advisories
-│       ├── AssistantView.tsx       # GenAI smog action planner & contextual advisor chat
-│       ├── CommunityView.tsx       # Daily challenges, custom challenge modal & community leaderboard
-│       ├── FitnessView.tsx         # Strava/Fitbit OAuth, GPX/CSV upload, Web Bluetooth HR & load ledger
-│       ├── SocialShareView.tsx     # Canvas impact card generator & social platform sharing
-│       ├── PrivacySettingsView.tsx # Workspace customization & GDPR privacy controls
-│       └── ErrorBoundary.tsx       # Resilient React error boundary
-├── .env.example                    # Environment variable template
-├── LICENSE                         # MIT License
-└── package.json                    # Scripts and dependencies
+│       ├── Onboarding.tsx          # Create profile, sample data, or restore a backup
+│       ├── OverviewView.tsx        # Live AQI dashboard & city search
+│       ├── AirTrendsView.tsx       # Multi-pollutant explorer, heatmap, 7-day comparison
+│       ├── HealthAdviceView.tsx    # Health profile, memory bank, forecast advice, chat
+│       ├── AssistantView.tsx       # Action planner & advisor chat
+│       ├── CommunityView.tsx       # Challenges & leaderboard
+│       ├── FitnessView.tsx         # Workout import, Bluetooth HR, exposure ledger
+│       ├── SocialShareView.tsx     # Canvas share-card studio
+│       ├── ApiKeysView.tsx         # Gemini & Open-Meteo keys (BYOK)
+│       ├── PrivacySettingsView.tsx # Customization, backups, data deletion
+│       └── ErrorBoundary.tsx
+├── public/
+│   ├── _headers                    # Netlify security headers (CSP etc.)
+│   ├── _redirects                  # Netlify SPA routing
+│   └── favicon.svg
+├── tests/                          # node:test suites (mocked Open-Meteo & Gemini, no network needed)
+├── netlify.toml                    # Netlify build settings
+└── package.json
 ```
 
 ---
 
-## Security & Privacy Architecture
+## Local Development
 
-- **Authentication & Session Isolation**:
-  - Passwords are hashed server-side using `crypto.scrypt` with unique 16-byte random salts and verified with `crypto.timingSafeEqual`.
-  - Revocable session tokens are hashed (HMAC-SHA256) before storage in SQLite and kept strictly in React memory on the client (never persisted in `localStorage` or `sessionStorage`).
-  - **Instant Test Login** creates an isolated per-session sandbox user so testers never see each other's profiles, workouts, or chats.
-- **Strict Row-Level Authorization**: Every private route (`/api/profile`, `/api/assistant/*`, `/api/health-advisor/*`, `/api/challenges/*`, `/api/fitness/*`, `/api/privacy/*`) enforces server-side Bearer authentication and scopes all SQL queries strictly with `WHERE user_id = ?`.
-- **Encrypted Third-Party Tokens**: Strava and Fitbit OAuth tokens are encrypted at rest with AES-256-GCM and exchanged strictly on the server with CSRF `state` verification.
-- **Input Validation & Parameterized Queries**: All request payloads are validated with `zod`, all SQLite statements are parameterized, and auth/AI endpoints are rate-limited.
-- **Server-Side AI Keys**: `GEMINI_API_KEY` is accessed exclusively on the backend and never exposed to client bundles.
+Requires **Node.js 22.18+** and npm.
 
----
-
-## Local Setup & Running
-
-### Prerequisites
-- Node.js 20+ (Node 22+ recommended)
-- npm
-
-### 1. Install Dependencies
 ```bash
 npm install
+npm run dev        # http://localhost:3000
 ```
 
-### 2. Configure Environment Variables
-Copy `.env.example` to `.env` and populate your keys:
+No `.env` file or keys are needed.
 
 ```bash
-cp .env.example .env
+npm run lint       # type-check
+npm test           # unit & integration tests (offline, mocked APIs)
+npm run build      # production build to dist/
+npm run preview    # serve the production build locally
 ```
 
-| Variable | Required | Description |
+---
+
+## Deploying to Netlify
+
+The repository is ready to deploy as-is.
+
+**Option A: connect the Git repository**
+1. In Netlify, choose **Add new site → Import an existing project** and pick this repository.
+2. Netlify reads `netlify.toml`: build command `npm run build`, publish directory `dist`, Node 22.
+3. Click **Deploy**. No environment variables are required.
+
+**Option B: drag and drop**
+1. Run `npm run build`.
+2. Drag the `dist/` folder onto the Netlify dashboard. The `_headers` and `_redirects` files are already inside it.
+
+Included automatically:
+- SPA routing (`/* → /index.html`), so deep links and refreshes work.
+- A strict Content Security Policy that only allows connections to Open-Meteo and the Gemini API, plus other security headers.
+- Long-term caching for fingerprinted assets.
+
+Other static hosts (Vercel, Cloudflare Pages, GitHub Pages, S3) work too. Serve `dist/`, route unknown paths to `index.html`, and apply the headers from `public/_headers`.
+
+---
+
+## API Keys (Bring Your Own Key)
+
+All keys are optional and entered by each user in the **API Keys** tab.
+
+| Key | Needed? | What it does |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Yes (for AI features) | Server-side API key for `@google/genai` |
-| `APP_URL` | Recommended | Public base URL of the app (used for OAuth callbacks) |
-| `SESSION_SECRET` | Optional | 32+ char secret for HMAC token hashing & AES-256-GCM token encryption (auto-generates an ephemeral fallback if omitted) |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Optional | Enables Sign in with Google OAuth 2.0 |
-| `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET` | Optional | Enables direct Strava activity sync |
-| `FITBIT_CLIENT_ID` / `FITBIT_CLIENT_SECRET` | Optional | Enables direct Fitbit activity sync |
+| **Gemini API key** | Optional | GenAI plans, chat and health forecasts. Get a free key at [Google AI Studio](https://aistudio.google.com/apikey). "Test & Save" verifies the key and lists the models it can use. |
+| **Open-Meteo API key** | Optional | Only for commercial use or higher limits. Without it, the free tier is used. |
 
-### 3. Run in Development
-```bash
-npm run dev
-```
-The full-stack server runs on `http://localhost:3000`.
-
-### 4. Type-Check & Build for Production
-```bash
-npm run lint
-npm run build
-NODE_ENV=production npm start
-```
+- Keys are stored only in the user's browser (or only for the current tab if **Remember keys** is off) and are sent only to Google or Open-Meteo.
+- Keys are never included in exports.
+- Recommended: restrict your Gemini key to the Generative Language API in Google Cloud, and don't save keys on shared computers.
 
 ---
 
-## OAuth Callback URLs
+## Privacy & Security
 
-If enabling optional OAuth providers, register these exact callback paths against your deployment `APP_URL`:
-- **Google Sign-In**: `<APP_URL>/auth/google/callback`
-- **Strava**: `<APP_URL>/auth/fitness/strava/callback`
-- **Fitbit**: `<APP_URL>/auth/fitness/fitbit/callback`
-
----
-
-## Deployment Notes
-
-- **Recommended Hosting (Zero Changes Required)**: Deploy directly on any persistent Node.js host such as **Render**, **Railway**, **Fly.io**, or **Google Cloud Run** (mount a persistent disk for `./data/breathewise.sqlite` or migrate the data layer to a managed database for multi-instance scaling).
-- **Netlify Note**: Because this application runs an Express backend (`server.ts`) with a local SQLite database file, it cannot be deployed directly as a static Netlify site without converting `/api/*` routes to Netlify Functions and replacing SQLite with a hosted database (e.g., Turso, PostgreSQL/Neon, or Firestore).
+- **No backend, no accounts, no tracking.** Data lives in the user's browser. Clearing site data, or using another browser or device, starts fresh unless a backup is restored.
+- **Validated storage:** stored data and imported backups are schema-checked, and corrupt entries are dropped instead of crashing the app.
+- **Untrusted AI output** is sanitized and clamped before display or storage.
+- **CSP** blocks scripts from other origins and limits network access to Open-Meteo and Gemini, which reduces the impact of any injected script on stored keys.
+- **Trade-off:** because there are no shared accounts, the leaderboard ranks you against a built-in reference community rather than other real users.
 
 ---
 
 ## License
 
-This project is licensed under the **MIT License** — see the [LICENSE](./LICENSE) file for details.
+This project is licensed under the **MIT License**. See the [LICENSE](./LICENSE) file for details.

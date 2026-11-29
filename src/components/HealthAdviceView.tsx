@@ -27,6 +27,7 @@ import type {
 interface HealthAdviceViewProps {
   user: UserAccount;
   airQuality: AirQualityData | null;
+  onOpenKeys: () => void;
 }
 
 const CONDITION_PRESETS = [
@@ -107,7 +108,7 @@ function categoryLabel(cat: HealthMemoryFact['category']): string {
   }
 }
 
-export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
+export function HealthAdviceView({ user, airQuality, onOpenKeys }: HealthAdviceViewProps) {
   const [healthProfile, setHealthProfile] = useState<HealthConditionProfile>({
     conditions: [],
     pollutantTriggers: [],
@@ -136,7 +137,8 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const [rememberedToast, setRememberedToast] = useState<string | null>(null);
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -160,9 +162,23 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
     };
   }, []);
 
+  // Scroll only the chat panel (not the whole page) to the newest message
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, chatLoading]);
+
+  useEffect(() => {
+    if (!rememberedToast) return;
+    const t = window.setTimeout(() => setRememberedToast(null), 6500);
+    return () => window.clearTimeout(t);
+  }, [rememberedToast]);
+
+  useEffect(() => {
+    if (!profileSaved) return;
+    const t = window.setTimeout(() => setProfileSaved(false), 2400);
+    return () => window.clearTimeout(t);
+  }, [profileSaved]);
 
   const toggleSelection = (
     field: 'conditions' | 'pollutantTriggers' | 'medications',
@@ -198,7 +214,6 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
       const { healthProfile: updated } = await api.updateHealthProfile(healthProfile);
       setHealthProfile(updated);
       setProfileSaved(true);
-      setTimeout(() => setProfileSaved(false), 2400);
       if (alsoGenerate) {
         await handleGenerateAdvice();
       }
@@ -260,6 +275,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
     try {
       const res = await api.sendChatMessage(content);
       setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
+      setOfflineChatNotice(res.engine === 'offline' ? res.fallbackReason || 'Built-in guidance was used.' : null);
       if (res.newlyRemembered && res.newlyRemembered.length > 0) {
         setMemories((prev) => [...res.newlyRemembered, ...prev]);
         setRememberedToast(
@@ -267,7 +283,6 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
             .map((m) => m.fact)
             .join('; ')}`
         );
-        setTimeout(() => setRememberedToast(null), 6500);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach AI advisor.');
@@ -376,6 +391,14 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
                   <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                     {advice.headline}
                   </h3>
+                  {advice.engine === 'offline' && (
+                    <p className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
+                      <span>Built-in guidance from live air data. {advice.fallbackReason || ''}</span>
+                      <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                        Open API Keys
+                      </button>
+                    </p>
+                  )}
                   <p className="text-sm text-slate-700 dark:text-slate-300 mt-2 leading-relaxed">
                     {advice.overallRiskNote}
                   </p>
@@ -519,7 +542,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
                   My Private Health &amp; Allergy Profile
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Stored strictly for your account and never exposed on public leaderboards.
+                  Stored only in this browser and never shown on leaderboards or share cards.
                 </p>
               </div>
               {profileSaved && (
@@ -584,6 +607,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
               <div className="flex items-center gap-2 max-w-sm">
                 <input
                   type="text"
+                  maxLength={60}
                   value={customTrigger}
                   onChange={(e) => setCustomTrigger(e.target.value)}
                   onKeyDown={(e) => {
@@ -636,6 +660,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
               <div className="flex items-center gap-2 max-w-sm">
                 <input
                   type="text"
+                  maxLength={80}
                   value={customMed}
                   onChange={(e) => setCustomMed(e.target.value)}
                   onKeyDown={(e) => {
@@ -797,7 +822,7 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
               <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+            <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-4 space-y-3.5" aria-live="polite">
               {messages.length === 0 ? (
                 <div className="space-y-3">
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -841,7 +866,14 @@ export function HealthAdviceView({ user, airQuality }: HealthAdviceViewProps) {
                   Checking forecast &amp; updating your private health memory...
                 </p>
               )}
-              <div ref={chatEndRef} />
+              {offlineChatNotice && !chatLoading && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                  Built-in guidance: {offlineChatNotice}{' '}
+                  <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                    Open API Keys
+                  </button>
+                </p>
+              )}
             </div>
 
             <form

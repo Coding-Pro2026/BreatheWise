@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Award, CheckCircle2, Plus, Trophy, X } from 'lucide-react';
-import { api } from '../lib/api';
+import { Award, CheckCircle2, Plus, Trash2, Trophy, X } from 'lucide-react';
+import { api, ApiError } from '../lib/api';
 import type { ChallengeItem, LeaderboardEntry, UserAccount } from '../types';
+import communityImage from '../assets/images/community_clean_commute_1795952690187.jpg';
 
 interface CommunityViewProps {
   user: UserAccount;
@@ -48,7 +49,18 @@ export function CommunityView({
   const [newCo2, setNewCo2] = useState(1.8);
   const [newImpactNote, setNewImpactNote] = useState('');
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
+
+  useEffect(() => {
+    if (!showCreateModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !creating) setShowCreateModal(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showCreateModal, creating]);
 
   const loadChallenges = async () => {
     setLoadingChallenges(true);
@@ -86,7 +98,7 @@ export function CommunityView({
 
   useEffect(() => {
     loadLeaderboard(scope);
-  }, [scope, user.points, user.privacy.leaderboardOptIn, user.privacy.anonymousMode]);
+  }, [scope, user.points, user.privacy.leaderboardOptIn, user.privacy.anonymousMode, user.profile.city]);
 
   const handleComplete = async (challenge: ChallengeItem) => {
     setCompletingId(challenge.id);
@@ -106,16 +118,35 @@ export function CommunityView({
         `Logged "${challenge.title}" — +${res.awardedPoints} points and ${res.co2SavedKg} kg CO₂e saved.`
       );
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        // Already logged today (e.g. from another tab): reflect that instead of offering the button again
+        setChallenges((prev) => prev.map((c) => (c.id === challenge.id ? { ...c, completedToday: true } : c)));
+      }
       setError(err instanceof Error ? err.message : 'Could not log challenge.');
     } finally {
       setCompletingId(null);
     }
   };
 
+  const handleDeleteChallenge = async (challenge: ChallengeItem) => {
+    if (!window.confirm(`Remove your custom challenge "${challenge.title}"? Points you already earned are kept.`)) return;
+    setDeletingId(challenge.id);
+    setError(null);
+    try {
+      await api.deleteChallenge(challenge.id);
+      setChallenges((prev) => prev.filter((c) => c.id !== challenge.id));
+      setFeedback(`Removed custom challenge "${challenge.title}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove challenge.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleCreateChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreating(true);
-    setError(null);
+    setCreateError(null);
     try {
       const { challenge } = await api.createChallenge({
         title: newTitle,
@@ -133,7 +164,8 @@ export function CommunityView({
       setNewImpactNote('');
       setFeedback(`Added custom neighborhood challenge "${challenge.title}".`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create challenge.');
+      // Show inside the modal: a page-level banner would be hidden behind the dialog
+      setCreateError(err instanceof Error ? err.message : 'Unable to create challenge.');
     } finally {
       setCreating(false);
     }
@@ -149,7 +181,7 @@ export function CommunityView({
         <div className="lg:col-span-5 relative min-h-[210px] bg-slate-900">
           {!bannerImgFailed ? (
             <img
-              src="/src/assets/images/community_clean_commute_1795952690187.jpg"
+              src={communityImage}
               alt="Families and neighbors cycling and walking along a winter city street"
               referrerPolicy="no-referrer"
               onError={() => setBannerImgFailed(true)}
@@ -229,7 +261,10 @@ export function CommunityView({
         {subTab === 'challenges' ? (
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
+            onClick={() => {
+              setCreateError(null);
+              setShowCreateModal(true);
+            }}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] transition-colors whitespace-nowrap self-start sm:self-auto"
           >
             <Plus className="w-4 h-4" />
@@ -339,8 +374,20 @@ export function CommunityView({
                   </div>
 
                   <div className="flex items-center justify-between gap-3 pt-1">
-                    <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                       Logged {item.totalCompletions}×
+                      {item.isCustom && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteChallenge(item)}
+                          disabled={deletingId === item.id}
+                          className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50"
+                          aria-label={`Remove custom challenge ${item.title}`}
+                          title="Remove custom challenge"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </span>
                     <button
                       type="button"
@@ -371,7 +418,7 @@ export function CommunityView({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           {!user.privacy.leaderboardOptIn && (
             <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-              Your account is currently hidden from the public leaderboard (Privacy Settings). You can still view community progress below.
+              You are hidden from the leaderboard (Privacy &amp; Theme settings). You can still view community progress below.
             </div>
           )}
 
@@ -470,6 +517,11 @@ export function CommunityView({
             </div>
 
             <form onSubmit={handleCreateChallenge} className="space-y-4">
+              {createError && (
+                <div role="alert" className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                  {createError}
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Challenge Title
@@ -545,7 +597,7 @@ export function CommunityView({
                     max={150}
                     required
                     value={newPoints}
-                    onChange={(e) => setNewPoints(Number(e.target.value))}
+                    onChange={(e) => setNewPoints(Math.round(Number(e.target.value)))}
                     className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
                   />
                 </div>

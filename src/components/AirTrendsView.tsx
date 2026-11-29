@@ -113,6 +113,7 @@ export function AirTrendsView({
   const [compareCityName, setCompareCityName] = useState<string>('');
   const [compareAq, setCompareAq] = useState<AirQualityData | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
 
   const isDark = user.preferences.theme === 'dark';
   const useEuAqi = user.preferences.aqiScale === 'eu';
@@ -134,13 +135,17 @@ export function AirTrendsView({
 
     let active = true;
     setCompareLoading(true);
+    setCompareError(null);
     api
       .getAirQuality(target.latitude, target.longitude, target.name, target.country)
       .then((res) => {
         if (active) setCompareAq(res.airQuality);
       })
       .catch(() => {
-        if (active) setCompareAq(null);
+        if (active) {
+          setCompareAq(null);
+          setCompareError(`Couldn't load ${target.name} for comparison. Try again shortly.`);
+        }
       })
       .finally(() => {
         if (active) setCompareLoading(false);
@@ -187,7 +192,7 @@ export function AirTrendsView({
     return (airQuality.dailyTrends || []).map((d) => ({
       label: d.dayLabel,
       pm25: d.avgPm25,
-      pm10: Number((d.avgPm25 * 1.45).toFixed(1)),
+      pm10: d.avgPm10 ?? d.avgPm25,
       no2: d.avgNo2,
       ozone: d.avgOzone,
       aqi: useEuAqi ? d.avgEuAqi : d.avgUsAqi,
@@ -227,7 +232,9 @@ export function AirTrendsView({
     : activeLayers.includes('pm10')
     ? { value: 45, label: 'WHO 24h PM10 (45 µg/m³)' }
     : activeLayers.includes('aqi')
-    ? { value: 100, label: 'Sensitive AQI (100)' }
+    ? useEuAqi
+      ? { value: 60, label: 'Poor EAQI (60)' }
+      : { value: 100, label: 'Sensitive AQI (100)' }
     : null;
 
   if (aqError) {
@@ -691,6 +698,12 @@ export function AirTrendsView({
             </div>
           </div>
 
+          {compareError && (
+            <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">
+              {compareError}
+            </p>
+          )}
+
           <div className="h-[250px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={dailyComparisonData} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
@@ -719,7 +732,7 @@ export function AirTrendsView({
                   fill={isDark ? '#475569' : '#cbd5e1'}
                   radius={[4, 4, 0, 0]}
                 />
-                {compareAq && !compareLoading && (
+                {compareAq && !compareLoading && compareAq.city.toLowerCase() === compareCityName.toLowerCase() && (
                   <Bar
                     dataKey="compareAvgPm25"
                     name={`${compareAq.city} Avg PM2.5 (µg/m³)`}

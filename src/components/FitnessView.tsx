@@ -1,24 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  Activity,
-  Bluetooth,
-  Check,
-  Copy,
-  Link2,
-  Plus,
-  RefreshCw,
-  Trash2,
-  Unlink,
-  Upload,
-} from 'lucide-react';
-import { api, ApiError, formatDistance } from '../lib/api';
-import type {
-  AirQualityData,
-  AuthConfigStatus,
-  FitnessActivity,
-  FitnessConnection,
-  UserAccount,
-} from '../types';
+import { Activity, Bluetooth, FileUp, Plus, Trash2, Upload } from 'lucide-react';
+import { api, formatDistance } from '../lib/api';
+import { clampTitle, MAX_DISTANCE_KM, MAX_DURATION_MIN, parseWorkoutCsv } from '../lib/workoutCsv';
+import type { AirQualityData, FitnessActivity, UserAccount } from '../types';
 
 interface FitnessViewProps {
   user: UserAccount;
@@ -40,6 +24,7 @@ function parseGpxText(xmlText: string): {
   title: string;
   durationMin: number;
   distanceKm: number;
+  avgHeartRate: number | null;
   recordedAt?: string;
 } {
   const parser = new DOMParser();
@@ -49,9 +34,19 @@ function parseGpxText(xmlText: string): {
   }
 
   const nameNode = doc.querySelector('trk > name') || doc.querySelector('metadata > name');
-  const title = nameNode?.textContent?.trim() || 'Imported GPX Workout';
+  const title = clampTitle(nameNode?.textContent || '', 'Imported GPX Workout');
 
   const points = Array.from(doc.querySelectorAll('trkpt'));
+  if (points.length === 0) {
+    throw new Error('This GPX file has no track points to import.');
+  }
+
+  // Garmin/Strava TrackPointExtension heart-rate samples (<gpxtpx:hr>), namespace-agnostic
+  const hrSamples = Array.from(doc.getElementsByTagNameNS('*', 'hr'))
+    .map((n) => Number(n.textContent))
+    .filter((v) => Number.isFinite(v) && v >= 30 && v <= 240);
+  const avgHeartRate =
+    hrSamples.length > 0 ? Math.round(hrSamples.reduce((s, v) => s + v, 0) / hrSamples.length) : null;
   let distanceKm = 0;
   let firstTime: number | null = null;
   let lastTime: number | null = null;
@@ -82,10 +77,11 @@ function parseGpxText(xmlText: string): {
       : Math.max(15, Math.round(distanceKm * 7));
 
   return {
-    title: title.slice(0, 95),
-    durationMin: Math.min(600, durationMin),
-    distanceKm: Number(distanceKm.toFixed(2)),
-    recordedAt: firstTime ? new Date(firstTime).toISOString() : undefined,
+    title,
+    durationMin: Math.min(MAX_DURATION_MIN, durationMin),
+    distanceKm: Number(Math.min(MAX_DISTANCE_KM, distanceKm).toFixed(2)),
+    avgHeartRate: avgHeartRate !== null && avgHeartRate >= 40 && avgHeartRate <= 230 ? avgHeartRate : null,
+    recordedAt: firstTime !== null ? new Date(firstTime).toISOString() : undefined,
   };
 }
 
@@ -103,13 +99,8 @@ function getLoadBadgeStyle(load: FitnessActivity['respiratoryLoadIndex']): strin
 }
 
 export function FitnessView({ user, airQuality }: FitnessViewProps) {
-  const [connections, setConnections] = useState<FitnessConnection[]>([]);
   const [activities, setActivities] = useState<FitnessActivity[]>([]);
-  const [authConfig, setAuthConfig] = useState<AuthConfigStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busyProvider, setBusyProvider] = useState<string | null>(null);
-  const [setupGuideProvider, setSetupGuideProvider] = useState<'strava' | 'fitbit' | null>(null);
-  const [copiedUri, setCopiedUri] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -126,17 +117,20 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
   const [bleBpm, setBleBpm] = useState<number | null>(null);
   const [bleDeviceName, setBleDeviceName] = useState<string | null>(null);
   const [bleConnecting, setBleConnecting] = useState(false);
+  const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bleDisconnectRef = useRef<(() => void) | null>(null);
+
+  // Release the Bluetooth GATT connection when leaving the view
+  useEffect(() => () => bleDisconnectRef.current?.(), []);
 
   const loadStatus = async () => {
     setLoading(true);
     try {
-      const [statusRes, configRes] = await Promise.all([api.getFitnessStatus(), api.getAuthConfig()]);
-      setConnections(statusRes.connections);
+      const statusRes = await api.getFitnessStatus();
       setActivities(statusRes.activities);
-      setAuthConfig(configRes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load fitness integrations.');
+      setError(err instanceof Error ? err.message : 'Unable to load your workouts.');
     } finally {
       setLoading(false);
     }
@@ -146,96 +140,6 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
     loadStatus();
   }, []);
 
-  useEffect(() => {
-    const handleMessage = async (event: MessageEvent) => {
-      const origin = event.origin;
-      if (
-        !origin.endsWith('.run.app') &&
-        !origin.includes('localhost') &&
-        origin !== window.location.origin
-      ) {
-        return;
-      }
-      if (event.data?.type === 'FITNESS_OAUTH_SUCCESS') {
-        const provider = event.data.provider as 'strava' | 'fitbit';
-        setNotice(`Connected ${provider.toUpperCase()} securely. Syncing recent workouts...`);
-        await loadStatus();
-        try {
-          const syncRes = await api.syncFitnessProvider(provider);
-          setActivities(syncRes.activities);
-          setNotice(`Synced ${syncRes.importedCount} new workout(s) from ${provider.toUpperCase()}.`);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : 'Connected, but initial sync failed.');
-        } finally {
-          setBusyProvider(null);
-        }
-      } else if (event.data?.type === 'FITNESS_OAUTH_ERROR') {
-        setBusyProvider(null);
-        setError(event.data.error || 'Fitness app connection was cancelled.');
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, []);
-
-  const handleConnectProvider = async (provider: 'strava' | 'fitbit') => {
-    setError(null);
-    setNotice(null);
-    const conn = connections.find((c) => c.provider === provider);
-    if (conn && !conn.configuredOnServer) {
-      setSetupGuideProvider(provider);
-      return;
-    }
-
-    setBusyProvider(provider);
-    try {
-      const { url } = await api.getFitnessOAuthUrl(provider);
-      const popup = window.open(url, `breathewise_${provider}_oauth`, 'width=560,height=680');
-      if (!popup) {
-        setBusyProvider(null);
-        setError('Popup blocked. Please enable popups to connect your fitness account.');
-      }
-    } catch (err) {
-      setBusyProvider(null);
-      if (err instanceof ApiError && err.status === 503) {
-        setSetupGuideProvider(provider);
-      } else {
-        setError(err instanceof Error ? err.message : `Unable to connect ${provider}.`);
-      }
-    }
-  };
-
-  const handleSyncProvider = async (provider: 'strava' | 'fitbit') => {
-    setBusyProvider(provider);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await api.syncFitnessProvider(provider);
-      setActivities(res.activities);
-      setNotice(`Imported ${res.importedCount} new activity record(s) from ${provider.toUpperCase()}.`);
-      await loadStatus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sync failed.');
-    } finally {
-      setBusyProvider(null);
-    }
-  };
-
-  const handleDisconnectProvider = async (provider: 'strava' | 'fitbit') => {
-    setBusyProvider(provider);
-    setError(null);
-    try {
-      await api.disconnectFitnessProvider(provider);
-      setNotice(`Disconnected ${provider.toUpperCase()} and deleted stored tokens.`);
-      await loadStatus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Disconnect failed.');
-    } finally {
-      setBusyProvider(null);
-    }
-  };
-
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -244,12 +148,15 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
 
     if (file.size > 2 * 1024 * 1024) {
       setError('Workout file must be smaller than 2 MB.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
+    setImporting(true);
     try {
       const text = await file.text();
-      if (file.name.toLowerCase().endsWith('.gpx')) {
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.gpx')) {
         const parsed = parseGpxText(text);
         const res = await api.importFitnessActivity({
           provider: 'gpx_import',
@@ -257,42 +164,43 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
           activityType: 'Outdoor GPS Session',
           durationMin: parsed.durationMin,
           distanceKm: parsed.distanceKm,
-          avgHeartRate: null,
+          avgHeartRate: parsed.avgHeartRate,
           outdoor: true,
           recordedAt: parsed.recordedAt,
         });
         setActivities(res.activities);
-        setNotice(`Imported GPX workout "${parsed.title}" (${parsed.distanceKm} km) and scored smog exposure.`);
-      } else if (file.name.toLowerCase().endsWith('.csv')) {
-        const lines = text
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        if (lines.length < 2) {
-          throw new Error('CSV must include a header row and at least one workout row.');
+        setNotice(
+          `Imported GPX workout "${parsed.title}" (${formatDistance(parsed.distanceKm, user.preferences.distanceUnit)}) and scored smog exposure.`
+        );
+      } else if (lowerName.endsWith('.csv')) {
+        const workouts = parseWorkoutCsv(text, file.name);
+        let imported = 0;
+        let lastError: string | null = null;
+        for (const w of workouts) {
+          try {
+            const res = await api.importFitnessActivity({ provider: 'csv_import', ...w });
+            setActivities(res.activities);
+            imported += 1;
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : 'Import failed.';
+          }
         }
-        const cols = lines[1].split(',').map((s) => s.trim());
-        const importedTitle = (cols[0] || file.name.replace(/\.csv$/i, '')).slice(0, 90);
-        const importedDuration = Math.min(600, Math.max(1, Number(cols[1]) || 30));
-        const importedDist = Math.min(250, Math.max(0, Number(cols[2]) || 0));
-        const importedHr = cols[3] && Number.isFinite(Number(cols[3])) ? Math.round(Number(cols[3])) : null;
-        const res = await api.importFitnessActivity({
-          provider: 'gpx_import',
-          title: importedTitle,
-          activityType: 'CSV Imported Workout',
-          durationMin: importedDuration,
-          distanceKm: importedDist,
-          avgHeartRate: importedHr && importedHr >= 40 && importedHr <= 230 ? importedHr : null,
-          outdoor: true,
-        });
-        setActivities(res.activities);
-        setNotice(`Imported CSV workout "${importedTitle}" into your private fitness ledger.`);
+        if (imported === 0) {
+          throw new Error(lastError || 'None of the CSV rows could be imported.');
+        }
+        const skipped = workouts.length - imported;
+        setNotice(
+          `Imported ${imported} workout${imported === 1 ? '' : 's'} from CSV into your private fitness ledger${
+            skipped > 0 ? ` (${skipped} skipped${lastError ? `: ${lastError}` : ''})` : ''
+          }.`
+        );
       } else {
         throw new Error('Please choose a .gpx or .csv workout export file.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to parse workout file.');
     } finally {
+      setImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -304,7 +212,10 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
       bluetooth?: {
         requestDevice: (opts: { filters: Array<{ services: string[] }> }) => Promise<{
           name?: string;
+          addEventListener?: (event: string, cb: () => void) => void;
           gatt?: {
+            connected?: boolean;
+            disconnect?: () => void;
             connect: () => Promise<{
               getPrimaryService: (service: string) => Promise<{
                 getCharacteristic: (char: string) => Promise<{
@@ -323,7 +234,7 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
 
     if (!nav.bluetooth) {
       setError(
-        'Direct Web Bluetooth pairing requires a Chromium desktop/Android browser with Bluetooth enabled. You can still sync via Strava, Fitbit, or GPX/CSV file upload.'
+        'Direct Web Bluetooth pairing requires a Chromium desktop/Android browser with Bluetooth enabled. You can still import GPX/CSV exports or log a workout manually.'
       );
       return;
     }
@@ -333,7 +244,15 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
       const device = await nav.bluetooth.requestDevice({
         filters: [{ services: ['heart_rate'] }],
       });
+      bleDisconnectRef.current?.();
       setBleDeviceName(device.name || 'Bluetooth Heart-Rate Strap');
+      device.addEventListener?.('gattserverdisconnected', () => {
+        setBleBpm(null);
+        setNotice('Heart-rate sensor disconnected.');
+      });
+      bleDisconnectRef.current = () => {
+        if (device.gatt?.connected) device.gatt.disconnect?.();
+      };
       const server = await device.gatt?.connect();
       if (!server) throw new Error('Could not open GATT connection.');
       const service = await server.getPrimaryService('heart_rate');
@@ -341,14 +260,23 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
       await characteristic.startNotifications();
       characteristic.addEventListener('characteristicvaluechanged', (ev) => {
         const value = ev.target.value;
+        if (!value || value.byteLength < 2) return;
         const flags = value.getUint8(0);
-        const bpm = (flags & 0x01) === 0 ? value.getUint8(1) : value.getUint16(1, true);
+        // Heart Rate Measurement: bit 0 of flags selects UINT8 vs UINT16 BPM format
+        const bpm = (flags & 0x01) === 0 ? value.getUint8(1) : value.byteLength >= 3 ? value.getUint16(1, true) : NaN;
+        if (!Number.isFinite(bpm) || bpm <= 0) return;
         setBleBpm(bpm);
         setAvgHr(String(bpm));
       });
       setNotice(`Paired with ${device.name || 'Heart-Rate Monitor'}. Live BPM will auto-fill your session log.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Bluetooth pairing cancelled.');
+      // The user dismissing the device chooser is not an error worth shouting about
+      const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+      if (name === 'NotFoundError') {
+        setNotice('Bluetooth pairing cancelled.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Bluetooth pairing failed.');
+      }
     } finally {
       setBleConnecting(false);
     }
@@ -360,14 +288,25 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
     setError(null);
     setNotice(null);
     try {
-      const hrNum = avgHr.trim() ? Number(avgHr) : null;
+      const hrNum = avgHr.trim() ? Math.round(Number(avgHr)) : null;
+      if (hrNum !== null && (!Number.isFinite(hrNum) || hrNum < 40 || hrNum > 230)) {
+        throw new Error('Average heart rate must be between 40 and 230 BPM (or left empty).');
+      }
+      const duration = Math.round(Number(durationMin));
+      if (!Number.isFinite(duration) || duration < 1 || duration > MAX_DURATION_MIN) {
+        throw new Error(`Duration must be between 1 and ${MAX_DURATION_MIN} minutes.`);
+      }
+      const distance = Number(distanceKm);
+      if (!Number.isFinite(distance) || distance < 0 || distance > MAX_DISTANCE_KM) {
+        throw new Error(`Distance must be between 0 and ${MAX_DISTANCE_KM} km.`);
+      }
       const res = await api.importFitnessActivity({
-        provider: bleDeviceName ? 'ble_sensor' : 'manual',
-        title: title.trim() || `${outdoor ? 'Outdoor' : 'Indoor'} ${activityType}`,
+        provider: bleBpm !== null ? 'ble_sensor' : 'manual',
+        title: clampTitle(title, `${outdoor ? 'Outdoor' : 'Indoor'} ${activityType}`),
         activityType,
-        durationMin: Number(durationMin),
-        distanceKm: Number(distanceKm),
-        avgHeartRate: hrNum && Number.isFinite(hrNum) ? Math.round(hrNum) : null,
+        durationMin: duration,
+        distanceKm: Number(distance.toFixed(2)),
+        avgHeartRate: hrNum,
         outdoor,
       });
       setActivities(res.activities);
@@ -381,28 +320,12 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
   };
 
   const handleDeleteActivity = async (id: string) => {
+    if (!window.confirm('Delete this workout from your private ledger?')) return;
     try {
       await api.deleteFitnessActivity(id);
       setActivities((prev) => prev.filter((a) => a.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete record.');
-    }
-  };
-
-  const activeCallbackUrl =
-    setupGuideProvider && authConfig
-      ? `${authConfig.appUrl}/auth/fitness/${setupGuideProvider}/callback`
-      : setupGuideProvider
-      ? `${window.location.origin}/auth/fitness/${setupGuideProvider}/callback`
-      : '';
-
-  const copyCallback = async () => {
-    try {
-      await navigator.clipboard.writeText(activeCallbackUrl);
-      setCopiedUri(true);
-      setTimeout(() => setCopiedUri(false), 2000);
-    } catch {
-      // Ignore
     }
   };
 
@@ -412,11 +335,11 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-            Connected Fitness Apps & Wearable Exertion Guard
+            Workout Log &amp; Wearable Exertion Guard
           </h2>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl leading-relaxed">
-            Sync workouts directly from Strava, Fitbit, GPX/CSV wearable exports, or a Bluetooth
-            heart-rate strap. BreatheWise pairs exertion with live {user.profile.city} PM2.5
+            Import GPX/CSV exports from any fitness app, pair a Bluetooth heart-rate strap, or log a
+            session manually. BreatheWise pairs exertion with live {user.profile.city} PM2.5
             {airQuality ? ` (${airQuality.current.pm25} µg/m³)` : ''} to score respiratory load.
           </p>
         </div>
@@ -432,10 +355,11 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+            disabled={importing}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 transition-colors whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>Import GPX / CSV</span>
+            <span>{importing ? 'Importing...' : 'Import GPX / CSV'}</span>
           </button>
 
           <button
@@ -468,134 +392,26 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
         </div>
       )}
 
-      {/* OAuth Provider Cards: Strava & Fitbit */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {(['strava', 'fitbit'] as const).map((provider) => {
-          const conn = connections.find((c) => c.provider === provider);
-          const label = provider === 'strava' ? 'Strava' : 'Fitbit';
-          const description =
-            provider === 'strava'
-              ? 'Pulls outdoor runs, rides, and walks with heart-rate telemetry via encrypted OAuth 2.0 tokens.'
-              : 'Syncs daily activity logs, active minutes, and heart-rate zones from your Fitbit wearable.';
-
-          return (
-            <div
-              key={provider}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-3">
-                  <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                    {label} Direct Sync
-                  </h3>
-                  <span
-                    className={`text-xs font-medium ${
-                      conn?.connected
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    {conn?.connected ? `Connected · ${conn.athleteName || label}` : 'Not connected'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed">
-                  {description}
-                </p>
-                {conn?.lastSyncedAt && (
-                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-2">
-                    Last synced: {new Date(conn.lastSyncedAt).toLocaleString()}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                {conn?.connected ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={busyProvider === provider}
-                      onClick={() => handleSyncProvider(provider)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${busyProvider === provider ? 'animate-spin' : ''}`}
-                      />
-                      <span>Sync Latest Activities</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyProvider === provider}
-                      onClick={() => handleDisconnectProvider(provider)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-                    >
-                      <Unlink className="w-3.5 h-3.5" />
-                      <span>Disconnect</span>
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busyProvider === provider || loading}
-                    onClick={() => handleConnectProvider(provider)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-slate-100 dark:text-slate-950 rounded-lg hover:bg-slate-800 dark:hover:bg-white disabled:opacity-60 transition-colors"
-                  >
-                    <Link2 className="w-3.5 h-3.5" />
-                    <span>
-                      {busyProvider === provider
-                        ? 'Authorizing...'
-                        : `Connect ${label} Account`}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Transparent OAuth Callback Setup Guide when server secrets aren't configured yet */}
-      {setupGuideProvider && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 text-xs text-slate-700 dark:text-slate-300 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <p className="font-semibold text-sm text-slate-900 dark:text-white">
-              Configure {setupGuideProvider === 'strava' ? 'Strava' : 'Fitbit'} OAuth Credentials
+      {/* How to bring in workouts from other apps */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+        <div className="flex items-start gap-3">
+          <FileUp className="w-5 h-5 text-[var(--accent-primary)] shrink-0 mt-0.5" />
+          <div className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed space-y-1.5">
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">Bring in workouts from any app, no account linking needed</p>
+            <p>
+              <strong className="text-slate-800 dark:text-slate-200">Strava:</strong> open an activity, then use the ⋯ menu and choose “Export GPX”, or
+              download your full archive (Settings → My Account → Download or Delete Your Account) and import its
+              <code className="font-mono"> activities.csv</code>.
             </p>
-            <button
-              type="button"
-              onClick={() => setSetupGuideProvider(null)}
-              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-            >
-              Dismiss
-            </button>
+            <p>
+              <strong className="text-slate-800 dark:text-slate-200">Garmin, Polar, Fitbit, Apple Health, Samsung Health:</strong> export an activity as GPX
+              or a CSV activity list (title, duration, distance, average heart rate, date columns are detected automatically,
+              up to 25 rows per file).
+            </p>
+            <p>Each workout is scored against live PM2.5 for your city and stored only in this browser.</p>
           </div>
-          <p className="leading-relaxed">
-            To connect live {setupGuideProvider === 'strava' ? 'Strava' : 'Fitbit'} accounts, add{' '}
-            <code className="font-mono">
-              {setupGuideProvider === 'strava' ? 'STRAVA_CLIENT_ID' : 'FITBIT_CLIENT_ID'}
-            </code>{' '}
-            and{' '}
-            <code className="font-mono">
-              {setupGuideProvider === 'strava' ? 'STRAVA_CLIENT_SECRET' : 'FITBIT_CLIENT_SECRET'}
-            </code>{' '}
-            in Settings → Secrets, and register this exact callback URL in your developer portal:
-          </p>
-          <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2">
-            <code className="font-mono text-[11px] truncate flex-1">{activeCallbackUrl}</code>
-            <button
-              type="button"
-              onClick={copyCallback}
-              className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white shrink-0"
-            >
-              {copiedUri ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedUri ? 'Copied' : 'Copy'}</span>
-            </button>
-          </div>
-          <p className="text-slate-500 dark:text-slate-400">
-            In the meantime, you can immediately upload GPX/CSV exports from Apple Health, Garmin,
-            or Strava, pair a Bluetooth heart-rate monitor, or log a workout below.
-          </p>
         </div>
-      )}
+      </div>
 
       {/* Manual / Live BLE Workout Logger */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
@@ -609,6 +425,7 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
             </label>
             <input
               type="text"
+              maxLength={100}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Morning Park Tempo Run"
@@ -744,10 +561,16 @@ export function FitnessView({ user, airQuality }: FitnessViewProps) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-              {activities.length === 0 ? (
+              {loading ? (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-xs text-slate-500">
-                    No synced workouts yet. Connect Strava/Fitbit, upload a GPX/CSV file, or log a session above.
+                    Loading your workouts...
+                  </td>
+                </tr>
+              ) : activities.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-xs text-slate-500">
+                    No workouts yet. Import a GPX/CSV export, pair a heart-rate strap, or log a session above.
                   </td>
                 </tr>
               ) : (

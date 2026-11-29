@@ -18,12 +18,14 @@ import type {
   HouseholdProfile,
   UserAccount,
 } from '../types';
+import indoorImage from '../assets/images/indoor_air_sanctuary_1795952690189.jpg';
 
 interface AssistantViewProps {
   user: UserAccount;
   airQuality: AirQualityData | null;
   onUserUpdated: (user: UserAccount) => void;
   onChallengeAdded: () => void;
+  onOpenKeys: () => void;
 }
 
 const QUICK_QUESTIONS = [
@@ -38,6 +40,7 @@ export function AssistantView({
   airQuality,
   onUserUpdated,
   onChallengeAdded,
+  onOpenKeys,
 }: AssistantViewProps) {
   const [plan, setPlan] = useState<AiActionPlan | null>(null);
   const [planLoading, setPlanLoading] = useState(true);
@@ -59,11 +62,27 @@ export function AssistantView({
   const [challengeAdded, setChallengeAdded] = useState(false);
   const [indoorImgFailed, setIndoorImgFailed] = useState(false);
 
-  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [offlineChatNotice, setOfflineChatNotice] = useState<string | null>(null);
 
+  // Re-sync the editor only when the saved profile actually changes (not on unrelated user updates
+  // like a theme toggle), so unsaved edits are not wiped out.
+  const profileKey = JSON.stringify(user.profile);
   useEffect(() => {
     setProfileDraft(user.profile);
-  }, [user.profile]);
+  }, [profileKey]);
+
+  useEffect(() => {
+    if (!rememberedNotice) return;
+    const t = window.setTimeout(() => setRememberedNotice(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [rememberedNotice]);
+
+  useEffect(() => {
+    if (!profileSavedToast) return;
+    const t = window.setTimeout(() => setProfileSavedToast(false), 2500);
+    return () => window.clearTimeout(t);
+  }, [profileSavedToast]);
 
   useEffect(() => {
     let active = true;
@@ -85,9 +104,11 @@ export function AssistantView({
     };
   }, []);
 
+  // Scroll only the chat panel (not the whole page) to the newest message
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, chatLoading]);
 
   const handleGeneratePlan = async () => {
     setGenerating(true);
@@ -106,11 +127,13 @@ export function AssistantView({
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
+    setPlanError(null);
     try {
-      const { user: updated } = await api.updateProfile({ profile: profileDraft });
+      const { user: updated } = await api.updateProfile({
+        profile: { ...profileDraft, neighborhood: profileDraft.neighborhood.trim() || user.profile.neighborhood },
+      });
       onUserUpdated(updated);
       setProfileSavedToast(true);
-      setTimeout(() => setProfileSavedToast(false), 2500);
     } catch (err) {
       setPlanError(err instanceof Error ? err.message : 'Failed to update household profile.');
     } finally {
@@ -148,13 +171,13 @@ export function AssistantView({
     if (!textOverride) setChatInput('');
 
     try {
-      const { userMessage, assistantMessage, newlyRemembered } = await api.sendChatMessage(content);
+      const { userMessage, assistantMessage, newlyRemembered, engine, fallbackReason } = await api.sendChatMessage(content);
       setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      setOfflineChatNotice(engine === 'offline' ? fallbackReason || 'Built-in guidance was used.' : null);
       if (newlyRemembered && newlyRemembered.length > 0) {
         setRememberedNotice(
           `Saved to your Health Advisor memory: ${newlyRemembered.map((m) => m.fact).join('; ')}`
         );
-        setTimeout(() => setRememberedNotice(null), 6000);
       }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Unable to reach AI advisor.');
@@ -165,6 +188,7 @@ export function AssistantView({
   };
 
   const handleClearChat = async () => {
+    if (!window.confirm('Clear your entire private advisor chat history? This cannot be undone.')) return;
     try {
       await api.clearChatHistory();
       setMessages([]);
@@ -234,6 +258,7 @@ export function AssistantView({
               </label>
               <input
                 type="text"
+                maxLength={80}
                 value={profileDraft.neighborhood}
                 onChange={(e) => setProfileDraft({ ...profileDraft, neighborhood: e.target.value })}
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
@@ -250,7 +275,10 @@ export function AssistantView({
                 max={20}
                 value={profileDraft.householdSize}
                 onChange={(e) =>
-                  setProfileDraft({ ...profileDraft, householdSize: Math.max(1, Number(e.target.value) || 1) })
+                  setProfileDraft({
+                    ...profileDraft,
+                    householdSize: Math.min(20, Math.max(1, Math.round(Number(e.target.value)) || 1)),
+                  })
                 }
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
               />
@@ -438,6 +466,14 @@ export function AssistantView({
                 <p className="text-sm sm:text-base text-slate-800 dark:text-slate-200 leading-relaxed">
                   {plan.executiveSummary}
                 </p>
+                {plan.engine === 'offline' && (
+                  <p className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md px-2 py-1">
+                    <span>Built-in plan from live air data. {plan.fallbackReason || ''}</span>
+                    <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                      Open API Keys
+                    </button>
+                  </p>
+                )}
               </div>
 
               {/* Low-Emission Daily Routines */}
@@ -489,7 +525,7 @@ export function AssistantView({
                   <div className="md:col-span-5 relative min-h-[180px] bg-slate-100 dark:bg-slate-800">
                     {!indoorImgFailed ? (
                       <img
-                        src="/src/assets/images/indoor_air_sanctuary_1795952690189.jpg"
+                        src={indoorImage}
                         alt="Sunlit winter living room with HEPA purifier and indoor plants"
                         referrerPolicy="no-referrer"
                         onError={() => setIndoorImgFailed(true)}
@@ -529,6 +565,11 @@ export function AssistantView({
                 </div>
 
                 <div className="p-6 divide-y divide-slate-200 dark:divide-slate-800">
+                  {filteredHacks.length === 0 && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      No {hackFilter.toLowerCase()} hacks in today’s plan. Try another cost tier.
+                    </p>
+                  )}
                   {filteredHacks.map((hack, idx) => (
                     <div key={`${hack.title}-${idx}`} className="py-4 first:pt-0 last:pb-0">
                       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
@@ -635,11 +676,11 @@ export function AssistantView({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-5 space-y-4" aria-live="polite">
             {messages.length === 0 ? (
               <div className="space-y-4">
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Conversations stay isolated to your account and are never shared on the community
+                  Conversations are stored only in this browser and are never shared on the community
                   leaderboard. Try a quick prompt below:
                 </p>
                 <div className="space-y-2">
@@ -683,7 +724,14 @@ export function AssistantView({
                 Analyzing local particulates and household context...
               </div>
             )}
-            <div ref={chatEndRef} />
+            {offlineChatNotice && !chatLoading && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                Built-in guidance: {offlineChatNotice}{' '}
+                <button type="button" onClick={onOpenKeys} className="underline font-semibold">
+                  Open API Keys
+                </button>
+              </p>
+            )}
           </div>
 
           {rememberedNotice && (

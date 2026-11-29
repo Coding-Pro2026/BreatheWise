@@ -59,6 +59,30 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
   const [headline, setHeadline] = useState('Cutting winter smog one daily habit at a time.');
   const [copiedCaption, setCopiedCaption] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const [fontsReady, setFontsReady] = useState(false);
+
+  // Redraw once web fonts finish loading so the PNG never ships with fallback fonts
+  useEffect(() => {
+    let active = true;
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (!fonts) {
+      setFontsReady(true);
+      return;
+    }
+    Promise.all([
+      fonts.load('700 46px "Plus Jakarta Sans"'),
+      fonts.load('500 24px "DM Sans"'),
+      fonts.load('600 42px "IBM Plex Mono"'),
+    ])
+      .catch(() => undefined)
+      .then(() => fonts.ready)
+      .finally(() => {
+        if (active) setFontsReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const publicIdentity = user.privacy.anonymousMode ? user.anonymousHandle : user.displayName;
   const locationLine = user.privacy.shareNeighborhoodOnCard
@@ -103,30 +127,42 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
     y += 52;
     ctx.fillStyle = palette.muted;
     ctx.font = '500 24px "DM Sans", system-ui, sans-serif';
-    ctx.fillText(`${publicIdentity}  ·  ${locationLine}`, padX, y);
+    ctx.fillText(`${publicIdentity}  ·  ${locationLine}`, padX, y, width - padX * 2);
 
     // Main wrapped headline
     y += 74;
     ctx.fillStyle = palette.ink;
     ctx.font = '700 46px "Plus Jakarta Sans", system-ui, sans-serif';
     const maxLineWidth = width - padX * 2;
-    const words = headline.trim().split(/\s+/);
+    const maxLines = format === 'landscape' ? 2 : 4;
+    const words = (headline.trim() || 'Cutting winter smog one daily habit at a time.').split(/\s+/);
+    const lines: string[] = [];
     let line = '';
-    let linesRendered = 0;
-    for (const w of words) {
-      const test = line ? `${line} ${w}` : w;
+    let truncated = false;
+    for (let i = 0; i < words.length; i++) {
+      const test = line ? `${line} ${words[i]}` : words[i];
       if (ctx.measureText(test).width > maxLineWidth && line) {
-        ctx.fillText(line, padX, y);
-        y += 58;
-        line = w;
-        linesRendered += 1;
-        if (linesRendered >= 2) break;
+        lines.push(line);
+        line = words[i];
+        if (lines.length === maxLines) {
+          truncated = true;
+          break;
+        }
       } else {
         line = test;
       }
     }
-    if (line && linesRendered < 3) {
-      ctx.fillText(line, padX, y);
+    if (!truncated && line) lines.push(line);
+    if (truncated) {
+      // Add an ellipsis to the last visible line so cut-off text is obvious
+      let last = lines[maxLines - 1];
+      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxLineWidth) {
+        last = last.slice(0, -1);
+      }
+      lines[maxLines - 1] = `${last.trimEnd()}…`;
+    }
+    for (const l of lines) {
+      ctx.fillText(l, padX, y);
       y += 58;
     }
 
@@ -155,10 +191,10 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
         const x = padX + idx * colW;
         ctx.fillStyle = palette.muted;
         ctx.font = '500 18px "DM Sans", system-ui, sans-serif';
-        ctx.fillText(m.label, x, statsTop + 10);
+        ctx.fillText(m.label, x, statsTop + 10, colW - 16);
         ctx.fillStyle = palette.ink;
         ctx.font = '600 42px "IBM Plex Mono", monospace';
-        ctx.fillText(m.value, x, statsTop + 66);
+        ctx.fillText(m.value, x, statsTop + 66, colW - 16);
       });
     } else {
       const colW = (width - padX * 2) / 2;
@@ -169,10 +205,10 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
         const rowY = statsTop + row * 155;
         ctx.fillStyle = palette.muted;
         ctx.font = '500 20px "DM Sans", system-ui, sans-serif';
-        ctx.fillText(m.label, x, rowY + 14);
+        ctx.fillText(m.label, x, rowY + 14, colW - 16);
         ctx.fillStyle = palette.ink;
         ctx.font = '600 54px "IBM Plex Mono", monospace';
-        ctx.fillText(m.value, x, rowY + 80);
+        ctx.fillText(m.value, x, rowY + 80, colW - 16);
       });
     }
 
@@ -183,18 +219,27 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
     const aqNote = airQuality
       ? `Today in ${airQuality.city}: US AQI ${airQuality.current.usAqi} (${airQuality.riskLevel}) · PM2.5 ${airQuality.current.pm25} µg/m³`
       : 'Tracked with BreatheWise Urban Air Quality Assistant';
-    ctx.fillText(aqNote, padX, footerY);
-  }, [style, format, headline, user, airQuality, currentRank, publicIdentity, locationLine]);
+    ctx.fillText(aqNote, padX, footerY, width - padX * 2);
+  }, [style, format, headline, user, airQuality, currentRank, publicIdentity, locationLine, fontsReady]);
 
   const handleDownloadPng = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const url = canvas.toDataURL('image/png');
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `breathewise-impact-${format}.png`;
-    link.click();
-    setShareFeedback('Downloaded high-resolution PNG card ready for Instagram, X, or LinkedIn.');
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setShareFeedback('Could not render the PNG. Please try again.');
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `breathewise-impact-${format}.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setShareFeedback('Downloaded high-resolution PNG card ready for Instagram, X, or LinkedIn.');
+    }, 'image/png');
   };
 
   const handleNativeShare = async () => {
@@ -236,7 +281,7 @@ export function SocialShareView({ user, airQuality, currentRank }: SocialShareVi
     try {
       await navigator.clipboard.writeText(postCaption);
       setCopiedCaption(true);
-      setTimeout(() => setCopiedCaption(false), 2000);
+      window.setTimeout(() => setCopiedCaption(false), 2000);
     } catch {
       setShareFeedback('Copy blocked by browser permissions. Select the text box below manually.');
     }
